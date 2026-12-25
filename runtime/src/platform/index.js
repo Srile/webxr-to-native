@@ -6,6 +6,15 @@ export function install(g) {
   const appId = g.__native.config?.app?.metaAppId
   const ready = appId ? P.init(String(appId)).then(() => true, (e) => { g.__native.log(3, `horizon init failed: ${e?.message ?? e}`); return false }) : Promise.resolve(false)
   const after = (f) => ready.then(ok => ok ? f() : Promise.reject(new Error('horizon not initialised')))
+  // The requests Meta ships in its Unity and Android (Kotlin) SDKs only, not in the C API the natives above call: they
+  // go to Horizon OS's own platform client core (host/platform/horizon_core.cpp), as those two SDKs' do. Connected at
+  // the first such request, so a game that makes none pays nothing at launch. A host built before these natives, and
+  // a Horizon OS without the core, have none to ask.
+  let core
+  const coreReady = () => core ??= (appId && typeof P.coreInit === 'function' && typeof P.coreRequest === 'function'
+    ? P.coreInit(String(appId)).then(() => true, (e) => { g.__native.log(3, `horizon platform client core: ${e?.message ?? e}`); return false })
+    : Promise.resolve(false))
+  const coreRequest = (module, request, data = {}, apiVersion = 1) => coreReady().then(ok => ok ? P.coreRequest(module, request, apiVersion, JSON.stringify(data)) : Promise.reject(new Error('no platform client core')))
   const horizon = Object.freeze({
     ready,
     // A failed init counts as a failed check (Meta's rule), so entitled() is false rather than rejected.
@@ -27,6 +36,13 @@ export function install(g) {
       purchase: (sku) => after(() => P.iapCheckout(String(sku))),
       consume: (sku) => after(() => P.iapConsume(String(sku))),
     }),
+    // Meta's Rate and Review: asks the store for its own rating dialog, over the game. Resolves { ok, code, message }
+    // and never rejects. ok: the store TOOK the request, which is all it tells an app; whether the dialog shows is
+    // the store's decision (not within 90 days of the last one, enough play time, a bought copy from the Production
+    // channel...). code: the platform's status (0; 1002 "not this time"), -1 where there was no client core to ask.
+    rateAndReview: () => coreRequest('rate_and_review', 'rate_and_review_launcher').then(
+      (a) => ({ ok: a?.code === 0, code: Number(a?.code), message: String(a?.message ?? '') }),
+      (e) => ({ ok: false, code: -1, message: String(e?.message ?? e) })),
     achievements: Object.freeze({ unlock: (k) => after(() => P.achUnlock(String(k))), add: (k, n = 1) => after(() => P.achAdd(String(k), n)), bits: (k, b) => after(() => P.achBits(String(k), String(b))), all: () => after(() => P.achAll()) }),
   })
   Object.defineProperty(g.navigator, 'horizon', { value: horizon, enumerable: true, configurable: false })

@@ -19,6 +19,8 @@ def hostMicrophone = project.hasProperty('host.microphone') && project.property(
 // headsets (src/sharedspaces/AndroidManifest.xml), only for a game that asks. Not on the phone.
 def hostSharedSpaces = !hostPhone && project.hasProperty('host.sharedSpaces') && project.property('host.sharedSpaces') == 'true'
 // The Meta Platform SDK loader (third_party/ovr_platform_android, tools/setup.sh) for a game with app.metaAppId: navigator.horizon.
+// With it, the manifest declares Horizon OS's platform client core (src/metaplatform/AndroidManifest.xml), for the
+// requests the loader's C API does not carry (navigator.horizon.rateAndReview).
 def hostMetaPlatform = !hostPhone && project.hasProperty('host.metaPlatform') && project.property('host.metaPlatform') == 'true'
 // Android Auto Backup of the app's files (localStorage, IndexedDB, saves), which Meta Cloud Backup syncs: app.cloudBackup.
 def hostCloudBackup = !hostPhone && project.hasProperty('host.cloudBackup') && project.property('host.cloudBackup') == 'true'
@@ -60,4 +62,5 @@ androidComponents { onVariants(selector().all()) { variant ->
     if (hostMicrophone) variant.sources.manifests.addStaticManifestFile(file('src/microphone/AndroidManifest.xml').absolutePath)
     if (hostCamera) variant.sources.manifests.addStaticManifestFile(file('src/camera/AndroidManifest.xml').absolutePath)
     if (hostSharedSpaces) variant.sources.manifests.addStaticManifestFile(file('src/sharedspaces/AndroidManifest.xml').absolutePath)
+    if (hostMetaPlatform) variant.sources.manifests.addStaticManifestFile(file('src/metaplatform/AndroidManifest.xml').absolutePath)
 } }

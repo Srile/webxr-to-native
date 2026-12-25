@@ -2,7 +2,8 @@
 // The SDK's C API through the loader in the APK (platform/ovr_api.h: Maven Central's Android Platform SDK, put in by
 // tools/pack.mjs when host.json sets app.metaAppId), opened at run time. Without an app id, without the loader (a
 // phone build, the desktop hosts) installPlatform installs nothing and navigator.horizon stays absent, which is the
-// web providers' cue.
+// web providers' cue. What the C API does not carry (Rate and Review) goes through Horizon OS's own platform client
+// core: platform/horizon_core.cpp.
 #include "js/natives.h"
 #include "js/bind.h"
 #include "js/engine.h"
@@ -13,6 +14,7 @@
 
 #ifdef __ANDROID__
 #include "platform/ovr_api.h"
+#include "platform/horizon_core.h"
 #include <dlfcn.h>
 #include <jni.h>
 
@@ -157,10 +159,12 @@ void installPlatform(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, H
   bind::fn(ctx, p, "lbWrite", pLbWrite); bind::fn(ctx, p, "lbRead", pLbRead);
   bind::fn(ctx, p, "achUnlock", pAchUnlock); bind::fn(ctx, p, "achAdd", pAchAdd); bind::fn(ctx, p, "achBits", pAchBits); bind::fn(ctx, p, "achAll", pAchAll);
   bind::fn(ctx, p, "iapProducts", pIapProducts); bind::fn(ctx, p, "iapPurchases", pIapPurchases); bind::fn(ctx, p, "iapCheckout", pIapCheckout); bind::fn(ctx, p, "iapConsume", pIapConsume);
+  installHorizonCore(ctx, p, svc);
   bind::setBool(ctx, p, "available", true);
 }
 
 void platformTick(HostServices& svc) {
+  horizonCoreTick(svc);
   if (!g_inited) return;
   for (;;) {
     ovrMessageHandle m = ovr_PopMessage(); if (!m) break;

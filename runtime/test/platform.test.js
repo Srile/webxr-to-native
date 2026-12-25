@@ -92,3 +92,33 @@ test('no Digital Goods without the purchase natives or without the SDK', () => {
   const g = Object.create(null); g.navigator = {}; g.__native = fakeNative({ config: { app: { metaAppId: '1' } }, platform: { available: true, init: () => Promise.resolve(true) } }); installPlatform(g)
   assert.equal('getDigitalGoodsService' in g, false); assert.equal(typeof g.navigator.horizon.iap.products, 'function')
 })
+
+// rateAndReview(): the second client (Horizon OS's platform client core), connected at the first request.
+function reviewSandbox(core, { init = true } = {}) {
+  const calls = []
+  const g = Object.create(null); g.navigator = {}; g.Promise = Promise
+  g.__native = fakeNative({ config: { app: { metaAppId: '123' } }, platform: { available: true, init: () => init ? Promise.resolve(true) : Promise.reject(new Error('init failed')),
+    ...(core && { coreInit: (id) => { calls.push(['coreInit', id]); return core.init instanceof Error ? Promise.reject(core.init) : Promise.resolve(true) },
+      coreRequest: (...a) => { calls.push(['coreRequest', ...a]); return core.answer instanceof Error ? Promise.reject(core.answer) : Promise.resolve(core.answer) } }) } })
+  installPlatform(g); return { horizon: g.navigator.horizon, calls }
+}
+test('rateAndReview connects the client core once, at the first request, and asks for the launcher', async () => {
+  const { horizon, calls } = reviewSandbox({ answer: { code: 0, message: '', data: '{}' } })
+  assert.deepEqual(calls, [])  // nothing at install: a game that never asks pays nothing
+  assert.deepEqual(await horizon.rateAndReview(), { ok: true, code: 0, message: '' })
+  await horizon.rateAndReview()
+  assert.deepEqual(calls, [['coreInit', '123'], ['coreRequest', 'rate_and_review', 'rate_and_review_launcher', 1, '{}'], ['coreRequest', 'rate_and_review', 'rate_and_review_launcher', 1, '{}']])
+})
+test('rateAndReview: the store passing is an answer, with its code', async () => {
+  const { horizon } = reviewSandbox({ answer: { code: 1002, message: 'feature not enabled', data: '' } })
+  assert.deepEqual(await horizon.rateAndReview(), { ok: false, code: 1002, message: 'feature not enabled' })
+})
+test('rateAndReview never rejects: no natives, no core on the OS, a request that failed, a failed SDK init', async () => {
+  assert.deepEqual(await reviewSandbox(null).horizon.rateAndReview(), { ok: false, code: -1, message: 'no platform client core' })
+  const absent = reviewSandbox({ init: new Error('no platform client core on this Horizon OS') })
+  assert.deepEqual(await absent.horizon.rateAndReview(), { ok: false, code: -1, message: 'no platform client core' })
+  assert.deepEqual(absent.calls, [['coreInit', '123']])
+  assert.deepEqual(await reviewSandbox({ answer: new Error('coreRequest: no answer') }).horizon.rateAndReview(), { ok: false, code: -1, message: 'coreRequest: no answer' })
+  // The core is its own client: the C SDK's init failing does not keep the request from it.
+  assert.equal((await reviewSandbox({ answer: { code: 0, message: '', data: '' } }, { init: false }).horizon.rateAndReview()).ok, true)
+})
