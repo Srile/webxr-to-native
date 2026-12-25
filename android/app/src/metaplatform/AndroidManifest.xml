@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Horizon OS's platform client core: merged into the Quest manifest only for a game whose host.json sets
+     app.metaAppId (android/app/build.gradle, Gradle property host.metaPlatform). The supplement is the Java class
+     (horizonos.supplement.hzplatformclientcore.HorizonPlatformCore) that Meta's Unity and Android (Kotlin) Platform
+     SDKs make their requests through; the OS adds it to an app that declares this element, and
+     host/platform/horizon_core.cpp calls it over JNI for what the native C SDK does not carry (Rate and Review:
+     navigator.horizon.rateAndReview). The element and the query are the ones Meta's own core-kotlin AAR merges into
+     an app's manifest. required="false": a Horizon OS without the supplement still installs the app, and the call
+     then answers that there was nothing to ask. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:horizonos="http://schemas.horizonos/sdk">
+    <horizonos:uses-horizonos-supplement horizonos:name="horizonos-supplement-hzplatformclientcore"
+        horizonos:minSupplementVersion="1" horizonos:targetSupplementVersion="2" horizonos:required="false"/>
+    <queries>
+        <package android:name="horizon.platform.service"/>
+    </queries>
+</manifest>

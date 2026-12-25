@@ -111,8 +111,9 @@ development and experiments; the Quest is the main target, and the Steam Frame r
   - `index.html`'s classic inline scripts, run before the entry as in a browser (opt-in: `web.inlineScripts`).
   - `navigator.userAgent` reads like Quest Browser's (Chrome for Android's in a phone build).
   - `navigator.horizon` exposes the Meta Platform SDK (entitlement, user, age category, leaderboards,
-    achievements, in-app purchases) in a Quest build whose `host.json` sets `app.metaAppId`. The SDK's loader
-    comes from Maven Central (`tools/setup.sh`) and goes into that APK only; no Java, no SDK download from Meta.
+    achievements, in-app purchases, the store's rating prompt) in a Quest build whose `host.json` sets
+    `app.metaAppId`. The SDK's loader comes from Maven Central (`tools/setup.sh`) and goes into that APK only; no
+    Java, no SDK download from Meta.
   - In-app purchases the way a Horizon Store PWA makes them in Quest Browser: the Digital Goods API
     (`getDigitalGoodsService('https://quest.meta.com/billing')`: `getDetails`, `listPurchases`, `consume`) and a
     `PaymentRequest` for the checkout, so a shop written for the PWA runs as it is. The same calls by SKU are
@@ -247,6 +248,36 @@ The store answers only for an app and a viewer it knows: the add-ons defined in 
 "In-app purchases and/or downloadable content" granted in the app's Data Use Checkup, and a viewer entitled to
 the app. Where the SDK cannot initialise, every call rejects.
 
+### Rate and Review
+
+With `app.metaAppId` set, a page can ask the Horizon Store for its rating dialog, shown over the game
+([Meta's Rate and Review](https://developers.meta.com/vr/documentation/unity/ps-rate-and-review/)):
+
+```js
+const { ok, code, message } = await navigator.horizon.rateAndReview()
+```
+
+It never rejects. `ok` says the store took the request, which is all the store tells an app: not whether the
+dialog showed, and never the rating. Whether it shows is the store's decision. Meta's rules at the time of writing:
+not within 90 days of the last prompt for the app, ten minutes played and a visit in the last 30 days, a copy the
+person owns (no trial), and an app that is in the Production release channel only, on a headset outside the
+Public Test Channel. So a build from an Alpha or Beta channel never shows it; a test user of the app's developer
+organisation skips those rules. `code` is the platform's status: `0`, `1002` for "not this time", and `-1` where
+there was nothing to ask (a Horizon OS without the client below, a request that failed). Treat every answer but
+`ok` alike, and go on with the game.
+
+Meta asks that the prompt comes at a natural pause (a level cleared, not at launch or in the middle of play),
+that an app does not first ask whether the person likes it and prompt only those who do, and that a rating is
+never rewarded.
+
+Meta ships this request in its Unity and Android (Kotlin) SDKs only, not in the native C SDK the rest of
+`navigator.horizon` runs on. Neither of those SDKs implements it: both pass a module name, a request name and JSON
+to a class Horizon OS adds to an app that declares it (`horizonos-supplement-hzplatformclientcore`). The runtime
+does the same over JNI, still without Java in the APK (`host/platform/horizon_core.cpp`), and a build with
+`app.metaAppId` declares the supplement in its manifest (`android/app/src/metaplatform/AndroidManifest.xml`).
+The dialog needs Horizon OS v210 or later. Other requests of those SDKs go
+the same way: `__native.platform.coreRequest(module, request, apiVersion, json)`.
+
 ### Anchors
 
 Nothing to configure: `anchors` is granted when asked for. A persistent handle is the anchor's UUID. The saved
@@ -364,7 +395,7 @@ leaves one off carries none of its native code or permissions, and its page does
 | `app.splash` | | an image the Quest shows instead of its loading void until the first frame |
 | `app.version` | the game's `package.json` version | the version name |
 | `app.orientation` | `landscape` | phones: `landscape`, `portrait` or `any` |
-| `app.metaAppId` | | the app's id in Meta's Developer Dashboard, as a string of digits (`"1234…"`: a JSON number that long loses digits): `navigator.horizon` (the Platform SDK's loader goes into the APK) |
+| `app.metaAppId` | | the app's id in Meta's Developer Dashboard, as a string of digits (`"1234…"`: a JSON number that long loses digits): `navigator.horizon` (the Platform SDK's loader goes into the APK, and the manifest declares Horizon OS's platform client core, for `rateAndReview`) |
 | `app.cloudBackup` | `false` | Android Auto Backup of the app's files (`localStorage`, IndexedDB, saves), which Meta Cloud Backup syncs |
 | `web.dist` | | the built web app |
 | `web.entry` | from `index.html` | the module the page starts from, for an `index.html` that loads it from a classic `<script src>` (the host does not run those) |
