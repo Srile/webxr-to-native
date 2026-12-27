@@ -59,7 +59,7 @@ development and experiments; the Quest is the main target, and the Steam Frame r
     With `xr.layers`, WebXR Layers' quad, cylinder and equirect layers as the runtime's own compositor layers
     (`createQuadLayer`, `createCylinderLayer`, `createEquirectLayer`, `getSubImage`): sampled once at the display's
     resolution and re-projected at the display's rate whatever the page's frame rate, under or over the projection
-    layer in the order of `renderState.layers`.
+    layer in the order of `renderState.layers` (`apps/hello-layers` shows each).
   - **Input:** Touch controllers with gamepads and haptics, hand tracking with 25 joints, the hand's menu gesture;
     the input profile names the page sees are configurable (`xr.controllerProfiles`).
   - **Controller models:** with `xr.renderModels`, the runtime's own (`XR_EXT_render_model`) as
@@ -535,7 +535,7 @@ host/        the native host (C++20, CMake): app/ core/ gl/ js/ xr/ audio/ img/ 
 runtime/     the browser surface in JavaScript (runtime/src) and its tests (runtime/test)
 android/     the Gradle shell that packs the native library, the runtime and the game into an APK
 apps/        test apps (hello-xr, hello-js, hello-rtc, hello-voice, hello-intl, hello-mic, hello-camera, hello-video,
-             hello-anchors, hello-persistent-anchors, hello-shared, hello-storage, hello-sw,
+             hello-anchors, hello-persistent-anchors, hello-shared, hello-storage, hello-sw, hello-layers,
              gl-bench) and the IWSDK benchmark scenes
 tools/       setup scripts, the builders (pack, mac, win, linux, ios), device, bridge, profile, test, bench
 licenses/    the licence texts of the third-party software the apps contain
