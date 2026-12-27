@@ -454,6 +454,8 @@ leaves one off carries none of its native code or permissions, and its page does
 | `gl.antialias` | `false` | flat frames: honour the page's `antialias` with a 4x multisampled drawing buffer |
 | `gl.multiDrawIndirect` | `true` | `WEBGL_multi_draw` as one indirect draw per call where the driver can |
 | `gl.withholdExtensions` | `[]` | WebGL extension names to hide from the page |
+| `gl.programCache` | `false` | keep the driver's binary of every program the page links (`<app cache dir>/gl-program-cache`) and load it on later launches instead of compiling and linking the shaders again. For a page with many programs: a Quest 3's driver keeps a small page's programs between launches by itself (about 50 material-sized ones; this switch gains nothing there), and beyond that none (200 programs: 12.4 s of compiling at every launch, 0.17 s with this on). Keyed on the compiled shader texts, the attribute bindings, the driver and the app build; emptied by an app or driver update, and after a launch that died while a binary was loading (twice in a row: off until the next update). `adb shell setprop debug.webxr.programcache 0` (or `1`) overrides it; `__native.shaderCacheStats()` counts what it did |
+| `gl.programCacheMB` | `32` | that folder's size limit (and at most 1024 programs). The least recently used go first, but none the running launch has used: an app that links more than fits keeps the same programs from launch to launch |
 | `gc.*` | | when V8 collects garbage: `enabled`, `semiSpaceMB` (16), `minorAfterSubmit` (0.25), `idle`, `idleMarginMs`, `flags` |
 | `gc.memoryReducer` | `true` | `false`: V8 runs without its memory reducer (`--no-memory-reducer`), the idle-time mark-compact that gives memory back once the page allocates little, and lowers the heap's limit with it |
 | `gc.pumpBudgetMs` | `0` | XR frames: the most time per frame for V8's own foreground tasks (incremental-marking steps mostly), the rest waiting for the next frame; `0` runs all that are queued. One always runs. `adb shell setprop debug.webxr.pumpbudget <ms>` overrides it |
@@ -562,7 +564,7 @@ ANGLE slice, plus 10 to 17 GB of checkouts. Each archive carries the licences of
 npm run test:runtime                                   # the JS runtime against fake natives (node --test)
 cmake -S host -B build-tests -G Ninja -DHOST_TESTS=ON && ninja -C build-tests
 # no Ninja on PATH? the SDK's: -DCMAKE_MAKE_PROGRAM="$(ls tools/sdk/android/cmake/*/bin/ninja)"
-for t in json_test loop_test gc_policy_test audio_test image_test raster_test gl_queue_test render_models_test anchors_test layers_test camera_test storage_test video_test http_body_test; do build-tests/$t; done
+for t in json_test loop_test gc_policy_test audio_test image_test raster_test gl_queue_test render_models_test anchors_test layers_test camera_test storage_test video_test program_cache_test http_body_test; do build-tests/$t; done
 node tools/test.mjs                                    # on a headset: every app in apps/ against its expected.png
 ```
 
@@ -582,8 +584,9 @@ host/        the native host (C++20, CMake): app/ core/ gl/ js/ xr/ audio/ img/ 
 runtime/     the browser surface in JavaScript (runtime/src) and its tests (runtime/test)
 android/     the Gradle shell that packs the native library, the runtime and the game into an APK
 apps/        test apps (hello-xr, hello-js, hello-rtc, hello-voice, hello-intl, hello-mic, hello-camera, hello-video,
-             hello-anchors, hello-persistent-anchors, hello-shared, hello-storage, hello-sw, hello-detach, hello-horizon, hello-pacing, hello-fetch, hello-layers,
-             gl-bench) and the IWSDK benchmark scenes
+             hello-anchors, hello-persistent-anchors, hello-shared, hello-storage, hello-sw, hello-detach,
+             hello-horizon, hello-pacing, hello-fetch, hello-layers, hello-program-cache, gl-bench) and the IWSDK
+             benchmark scenes
 tools/       setup scripts, the builders (pack, mac, win, linux, ios), device, bridge, profile, test, bench
 licenses/    the licence texts of the third-party software the apps contain
 third_party/ downloaded by the setup scripts (gitignored)

@@ -19,6 +19,7 @@ struct HostServices {
   Egl* egl = nullptr; OpenXrDevice* xr = nullptr; Engine* engine = nullptr; Host* host = nullptr;
   CodeCache* codeCache = nullptr;  // V8 code caches for the page's modules (js/code_cache.h); null: none
   const Json* config = nullptr; std::string filesDir, packageName, systemName;
+  std::string appBuild;  // what tells this build of the app from the next (Android: versionCode and install time); caches key on it
   void* javaVm = nullptr; void* activity = nullptr;  // JavaVM*, jobject (the NativeActivity) for SDKs that need them
   // XR control implemented by Host (begins/ends the session loop).
   std::function<bool(const Json& opts, Json& out)> xrBegin; std::function<void()> xrEnd;

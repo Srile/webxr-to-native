@@ -566,6 +566,10 @@ if(HOST_TESTS)
   # The body read of the Android transport (net/http_body.h): a read that fails, or a body short of its Content-Length.
   add_executable(http_body_test tests/http_body_test.cpp)
   target_include_directories(http_body_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  # gl.programCache: keys, records, the folder's limits and crash sentinel, and the deferred compiles over a made-up driver.
+  add_executable(program_cache_test tests/program_cache_test.cpp core/fs.cpp)
+  target_include_directories(program_cache_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(program_cache_test Threads::Threads)
   if(NOT WIN32)  # WP-28g: the desktop asset path, mapped and read (POSIX)
     add_executable(assets_test tests/assets_test.cpp net/assets.cpp)
     target_include_directories(assets_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

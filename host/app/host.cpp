@@ -185,8 +185,9 @@ bool Host::startJs() {
   svc_.javaVm = app_->activity->vm; svc_.activity = app_->activity->clazz;
   // Bytecode from the last launch (host.json debug.codeCache): the page's scripts skip their parse and compile. Keyed
   // on this build (V8, its flags, the APK's versionCode and install time), so an update never takes a stale one.
+  svc_.appBuild = packageBuild(svc_.javaVm, svc_.activity);  // the GL program cache keys on it too (gl/program_cache.h)
   if (config_.at("debug").bo("codeCache", true)) {
-    codeCache_.init(svc_.filesDir + "/code-cache", std::string(v8::V8::GetVersion()) + "|" + GcScheduler::v8Flags(gcCfg_) + "|" + packageBuild(svc_.javaVm, svc_.activity));
+    codeCache_.init(svc_.filesDir + "/code-cache", std::string(v8::V8::GetVersion()) + "|" + GcScheduler::v8Flags(gcCfg_) + "|" + svc_.appBuild);
     svc_.codeCache = &codeCache_;
   }
   svc_.xrBegin = [this](const Json& o, Json& out) { return xrBegin(o, out); };
