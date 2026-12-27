@@ -55,6 +55,7 @@ class Host {
   OpenXrDevice xr_;
   Assets assets_; Http http_; LocalStorage store_;
   GcScheduler gc_; GcConfig gcCfg_;
+  double pumpBudgetMs_ = 0, taskBudgetMs_ = 0;  // gc.pumpBudgetMs, js.taskBudgetMs: an XR frame's budgets; 0 = none
   Engine engine_; std::unique_ptr<Inspector> inspector_; Modules modules_;
   HostServices svc_;
   CodeCache codeCache_; CodeCachePasses codeCachePasses_;  // the code caches are written some seconds into XR

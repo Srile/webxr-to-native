@@ -544,6 +544,9 @@ if(HOST_TESTS)
   target_include_directories(json_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   add_executable(loop_test tests/loop_test.cpp core/loop.cpp)
   target_include_directories(loop_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  # host.json gc.*: the defaults and the V8 flag string (no V8).
+  add_executable(gc_policy_test tests/gc_policy_test.cpp)
+  target_include_directories(gc_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   # WP-08: the audio graph's DSP, rendered offline on the Mac.
   add_executable(audio_test tests/audio_test.cpp audio/graph.cpp audio/analyser.cpp audio/context.cpp audio/offline.cpp audio/decode.cpp audio/resampler.cpp audio/webm.cpp audio/mp3.cpp audio/aac.cpp)
   target_include_directories(audio_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${TP}/stb ${TP}/dr_libs)

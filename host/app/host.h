@@ -75,6 +75,7 @@ class Host {
   NativeClear clear_;
   Assets assets_; Http http_; LocalStorage store_;
   GcScheduler gc_; GcConfig gcCfg_;  // GC right after the frame submit (js/gc.h)
+  double pumpBudgetMs_ = 0, taskBudgetMs_ = 0;  // gc.pumpBudgetMs, js.taskBudgetMs: an XR frame's budgets (tick); 0 = none
   Engine engine_; std::unique_ptr<Inspector> inspector_; Modules modules_;
   CodeCache codeCache_; CodeCachePasses codeCachePasses_;  // host.json debug.codeCache (js/code_cache.h); saved by saveCodeCaches
   HostServices svc_;
