@@ -1,0 +1,7 @@
+{
+  "app": { "name": "hello-xr-restart", "package": "gg.dmnshd.webxrhost.helloxrrestart" },
+  "mode": "js",
+  "web": { "origin": "https://app.local", "query": "" },
+  "xr": { "autoEnter": true, "preferredRate": 72 },
+  "debug": { "inspector": true, "port": 9258 }
+}
