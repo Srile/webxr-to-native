@@ -387,7 +387,7 @@ leaves one off carries none of its native code or permissions, and its page does
 | `media.camera` | `false` | `getUserMedia` for video: the passthrough cameras of a Quest 3 or 3S; adds the `HEADSET_CAMERA` permission, asked for on first use |
 | `js.intl` | `false` | Android: link the V8 with ICU (+4.5 MB APK) for `Intl`; the other hosts always have it |
 | `js.workerHeapMB` | `512` | each worker's JS heap limit: a worker that reaches it is terminated with an `error` event on its `Worker`, instead of taking the app down |
-| `js.taskBudgetMs` | `0` | XR frames: the most time per frame for what the page has queued (fetch and decode completions, worker messages, timers); the rest waits for the next frame, in order. `0` runs everything due, every frame. Due timers keep half of it whatever the tasks cost, the first task and the first due timer of a frame always run, and nothing is held back for more than 250 ms. `adb shell setprop debug.webxr.taskbudget <ms>` overrides it |
+| `js.taskBudgetMs` | `0` | XR frames: the most time per frame for what the page has queued (fetch and decode completions, worker messages, timers); the rest waits for the next frame, in order. `0` runs everything due, every frame. Due timers keep half of it whatever the tasks cost, the first task and the first due timer of a frame always run, and nothing is held back for more than 250 ms (`apps/hello-pacing` loads the queue inside a session). `adb shell setprop debug.webxr.taskbudget <ms>` overrides it |
 | `js.v8Threads` | `2` | V8's thread pool (concurrent marking and sweeping, background compiles), shared by the page and its workers; 1 to 8 |
 | `xr.autoEnter` | `false` | grant the page's `offerSession` at launch (enter XR without a click) |
 | `xr.preferredRate` | the runtime's | display refresh rate to ask for (72, 80, 90, 120) |
@@ -535,7 +535,7 @@ host/        the native host (C++20, CMake): app/ core/ gl/ js/ xr/ audio/ img/ 
 runtime/     the browser surface in JavaScript (runtime/src) and its tests (runtime/test)
 android/     the Gradle shell that packs the native library, the runtime and the game into an APK
 apps/        test apps (hello-xr, hello-js, hello-rtc, hello-voice, hello-intl, hello-mic, hello-camera, hello-video,
-             hello-anchors, hello-persistent-anchors, hello-shared, hello-storage, hello-sw,
+             hello-anchors, hello-persistent-anchors, hello-shared, hello-storage, hello-sw, hello-pacing,
              gl-bench) and the IWSDK benchmark scenes
 tools/       setup scripts, the builders (pack, mac, win, linux, ios), device, bridge, profile, test, bench
 licenses/    the licence texts of the third-party software the apps contain

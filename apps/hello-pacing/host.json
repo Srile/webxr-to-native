@@ -1,0 +1,9 @@
+{
+  "app": { "name": "hello-pacing", "package": "gg.dmnshd.webxrhost.hellopacing" },
+  "mode": "js",
+  "web": { "origin": "https://app.local", "query": "" },
+  "xr": { "autoEnter": true, "preferredRate": 90 },
+  "js": { "taskBudgetMs": 4 },
+  "gc": { "pumpBudgetMs": 2 },
+  "debug": { "inspector": true, "port": 9242 }
+}
