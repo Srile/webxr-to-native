@@ -181,6 +181,8 @@ list. DELETE_STATUS, VALIDATE_STATUS, ATTACHED_SHADERS, `getUniform`, `getAttach
 still ask GL; so does the info log after `validateProgram`. The host logs the first XR frame's syncs
 (`first xr frame: N gl-thread syncs (callers)`; the bridge's `stats` has `firstXrSyncs`).
 
+Names read back from `getActiveUniform`, `getActiveAttrib`, `getUniform`, `getActiveUniformBlockName`, `getTransformFeedbackVarying`, and `collectProgram` are never sized from the driver's max-length query alone (`host/core/gl_names.h`): the buffer starts at 1024 bytes and grows while the driver fills it, so a driver that answers `GL_ACTIVE_*_MAX_LENGTH` of 0 or too short still returns complete names (logged once per call site).
+
 Multi-draw has two paths. **Indirect** (GL_EXT_multi_draw_indirect +
 GL_EXT_base_instance, ES 3.1; host.json `gl.multiDrawIndirect`, default on):
 `multidraw.js` builds the DrawElements/DrawArraysIndirectCommand records from

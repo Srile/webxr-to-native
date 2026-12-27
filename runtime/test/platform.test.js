@@ -92,6 +92,47 @@ test('no Digital Goods without the purchase natives or without the SDK', () => {
   const g = Object.create(null); g.navigator = {}; g.__native = fakeNative({ config: { app: { metaAppId: '1' } }, platform: { available: true, init: () => Promise.resolve(true) } }); installPlatform(g)
   assert.equal('getDigitalGoodsService' in g, false); assert.equal(typeof g.navigator.horizon.iap.products, 'function')
 })
+test('horizon.userProof returns one-time nonce and rejects when init failed', async () => {
+  const mk = (init) => {
+    const g = Object.create(null); g.navigator = {}; g.Promise = Promise
+    g.__native = fakeNative({ config: { app: { metaAppId: '123' } }, platform: { available: true, init: () => init ? Promise.resolve(true) : Promise.reject(new Error('init failed')), userProof: () => Promise.resolve('nonce-abc') } })
+    installPlatform(g); return g.navigator.horizon
+  }
+  assert.equal(await mk(true).userProof(), 'nonce-abc')
+  await assert.rejects(mk(false).userProof(), /not initialised/)
+})
+test('horizon.invites exposes Group Presence calls when bound and validates short words', async () => {
+  const calls = []
+  let arrival = { destination: 'forest_lobby', lobby: 'room-42' }
+  const g = Object.create(null); g.navigator = {}; g.Promise = Promise
+  g.__native = fakeNative({
+    config: { app: { metaAppId: '123' }, platform: { invites: true } },
+    platform: {
+      available: true, init: () => Promise.resolve(true),
+      invitePresence: (d, l) => { calls.push(['presence', d, l]); return Promise.resolve(true) },
+      invitePanel: () => { calls.push(['panel']); return Promise.resolve({ sent: true }) },
+      inviteClear: () => { calls.push(['clear']); return Promise.resolve(true) },
+      inviteArrival: () => { const a = arrival; arrival = null; return a },
+    },
+  })
+  installPlatform(g)
+  const inv = g.navigator.horizon.invites
+  assert.ok(inv && Object.isFrozen(inv))
+  assert.equal(await inv.presence('forest_lobby', 'room-42'), true)
+  assert.deepEqual(await inv.panel(), { sent: true })
+  assert.equal(await inv.clear(), true)
+  assert.deepEqual(await inv.arrival(), { destination: 'forest_lobby', lobby: 'room-42' })
+  assert.equal(await inv.arrival(), null)
+  await assert.rejects(inv.presence('bad space', 'room-42'), TypeError)
+  await assert.rejects(inv.presence('forest_lobby', ''), TypeError)
+  assert.deepEqual(calls, [['presence', 'forest_lobby', 'room-42'], ['panel'], ['clear']])
+})
+test('horizon.invites is absent when platform.invites natives are not bound', () => {
+  const g = Object.create(null); g.navigator = {}; g.Promise = Promise
+  g.__native = fakeNative({ config: { app: { metaAppId: '123' } }, platform: { available: true, init: () => Promise.resolve(true) } })
+  installPlatform(g)
+  assert.equal('invites' in g.navigator.horizon, false)
+})
 
 // rateAndReview(): the second client (Horizon OS's platform client core), connected at the first request.
 function reviewSandbox(core, { init = true } = {}) {
