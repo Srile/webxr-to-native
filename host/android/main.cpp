@@ -15,25 +15,27 @@ struct State { std::unique_ptr<host::Host> h; ANativeWindow* boundWindow = nullp
 void onCmd(android_app* app, int32_t cmd) {
   auto* st = (State*)app->userData;
   switch (cmd) {
-    // The Quest entry queues windows without blocking Android's UI thread (android/quest_entry.cpp): acquire a
-    // reference here only if the window is still live, and release it (plus any retired windows) after unbinding EGL.
-    case APP_CMD_INIT_WINDOW: {
-      ANativeWindow* win = host::quest::takeWindow(app);
-      if (st->boundWindow && st->boundWindow != win) {
-        if (st->h) st->h->onWindowLost();
-        host::quest::releaseWindow(app, st->boundWindow);
-        st->boundWindow = nullptr;
-      }
-      if (win) {
-        if (st->boundWindow == win) ANativeWindow_release(win);
-        else { st->boundWindow = win; if (st->h) st->h->onWindow(win); }
+    case APP_CMD_INIT_WINDOW:
+      if (!host::quest::active()) { if (st->h) st->h->onWindow(app->window); break; }
+      // android.nonBlockingLifecycle (android/quest_entry.cpp): windows are queued without waiting for this thread, so
+      // the one queued may be gone by now. Take a reference only to a window that is still live, and release it
+      // (and every window retired meanwhile) once its EGL surface is dropped.
+      {
+        ANativeWindow* win = host::quest::takeWindow(app);
+        if (st->boundWindow && st->boundWindow != win) {
+          if (st->h) st->h->onWindowLost();
+          host::quest::releaseWindow(app, st->boundWindow);
+          st->boundWindow = nullptr;
+        }
+        if (win) {
+          if (st->boundWindow == win) ANativeWindow_release(win);
+          else { st->boundWindow = win; if (st->h) st->h->onWindow(win); }
+        }
       }
       break;
-    }
     case APP_CMD_TERM_WINDOW:
       if (st->h) st->h->onWindowLost();
-      host::quest::releaseWindow(app, st->boundWindow);
-      st->boundWindow = nullptr;
+      if (host::quest::active()) { host::quest::releaseWindow(app, st->boundWindow); st->boundWindow = nullptr; }
       break;
     case APP_CMD_RESUME: if (st->h) st->h->onResume(); break;
     case APP_CMD_PAUSE: if (st->h) st->h->onPause(); break;
@@ -58,26 +60,21 @@ void android_main(android_app* app) {
   ranBefore = true;
   State st; app->userData = &st; app->onAppCmd = onCmd; app->onInputEvent = onInput;
   st.h = std::make_unique<host::Host>(app);
+  // android.nonBlockingLifecycle: nothing waits for this thread, so Android or the stop timer may end the process
+  // while it is still in a pass; the entry asks for the page's saves through this (android/quest_entry.h).
+  if (host::quest::active()) host::quest::setStopFlush([](void* h) { return ((host::Host*)h)->requestSaveFlush(); }, st.h.get());
   if (!st.h->start()) { HOST_LOGE("host start failed"); st.fatal = true; }
-  while (!app->destroyRequested && !host::quest::destroying()) {
+  while (!app->destroyRequested) {
     int events; android_poll_source* source;
     // Non-blocking poll: the XR frame loop paces itself in xrWaitFrame.
-    while (ALooper_pollOnce(0, nullptr, &events, (void**)&source) >= 0) {
-      if (host::quest::destroying()) { app->destroyRequested = 1; break; }
-      if (source) source->process(app, source);
-      if (app->destroyRequested) break;
-    }
-    if (app->destroyRequested || host::quest::destroying()) break;
+    while (ALooper_pollOnce(0, nullptr, &events, (void**)&source) >= 0) { if (source) source->process(app, source); if (app->destroyRequested) break; }
+    if (app->destroyRequested) break;
     if (st.fatal) { ALooper_pollOnce(100, nullptr, &events, (void**)&source); continue; }
-    if (!st.h->tick()) {
-      HOST_LOGI("host loop ended; finishing activity");
-      if (!host::quest::destroying()) ANativeActivity_finish(app->activity);
-      st.fatal = true;
-    }
+    if (!st.h->tick()) { HOST_LOGI("host loop ended; finishing activity"); host::quest::finishActivity(app); st.fatal = true; }
   }
-  // The 5-second stop timer already started on the UI thread in onDestroy (android/quest_entry.cpp); arm it here too
-  // in case the loop ended on its own so a hung teardown cannot linger.
-  host::quest::armStopTimer();
+  // android.nonBlockingLifecycle: the stop timer started in onDestroy; started here too for a loop that ended on its
+  // own, so a teardown that hangs cannot linger. From here the saves are this thread's to write (~Host, first thing).
+  if (host::quest::active()) { host::quest::armStopTimer(); host::quest::hostTeardown(); }
   st.h.reset();
   // The process ends with its activity, as the phone host's does (android/phone_host.cpp): V8 cannot start again in
   // it (above), so a kept process only lingers. Android keeps a finished activity's process cached, where its audio

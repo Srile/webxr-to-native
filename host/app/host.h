@@ -19,6 +19,7 @@
 #include "js/natives.h"
 #include "js/bridge.h"
 #include "js/code_cache.h"
+#include <atomic>
 #include <functional>
 #include <vector>
 
@@ -51,6 +52,7 @@ class Host {
   void detach();
   void useAssetManager(AAssetManager* am) { assetMgr_ = am; }
   void ownLooper() { pollLooper_ = true; }
+  bool requestSaveFlush();  // any thread: the saves written at the JS thread's next safe point (host.cpp)
   bool tick();   // one loop iteration; false = exit
   const Json& config() const { return config_; }
 
@@ -97,7 +99,9 @@ class Host {
   bool eglUp_ = false, xrInstance_ = false, xrSession_ = false, xrActive_ = false, resumed_ = false, clearUp_ = false, jsUp_ = false;
   uint32_t pauses_ = 0;  // onPause calls (HostServices::appPauses)
   ANativeWindow* window_ = nullptr;
-  XrWindowState xrWin_;
+  XrWindowState xrWin_;  // android.nonBlockingLifecycle: the window's EGL surface around an XR session (core/xr_window_state.h)
+  bool bindWindowOrDrop(ANativeWindow* win);
+  std::atomic<v8::Isolate*> flushIsolate_{nullptr};  // requestSaveFlush's, once the engine is up
   double statT_ = 0; int frames_ = 0; double lastFlat_ = 0; double jsMs_ = 0, waitMs_ = 0, endMs_ = 0;
   double lastFrameStart_ = 0, lastFrameEnd_ = 0;  // the slow-frame diagnostic's
   XrSessionState lastState_ = XR_SESSION_STATE_UNKNOWN;
