@@ -22,6 +22,8 @@ struct HostServices {
   void* javaVm = nullptr; void* activity = nullptr;  // JavaVM*, jobject (the NativeActivity) for SDKs that need them
   // XR control implemented by Host (begins/ends the session loop).
   std::function<bool(const Json& opts, Json& out)> xrBegin; std::function<void()> xrEnd;
+  // XR frames from now on although the page has no projection swapchain yet: it made a compositor layer first.
+  std::function<void()> xrPresent;
   std::function<void()> requestExit;
   // The headset's scene permission (USE_SCENE: planes, meshes, hit-test, environment depth), asked before an
   // immersive session that wants any of them (webxr/index.js) so its dialog shows while nothing is drawn over it.

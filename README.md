@@ -56,6 +56,10 @@ development and experiments; the Quest is the main target, and the Steam Frame r
   - **A space shared by the headsets in a room:** Quest Browser's experimental `shared` feature and reference
     space, with its `UUId` (opt-in, `xr.sharedSpaces`; see [Shared spaces](#shared-spaces)).
   - **Layers:** projection layers (`XRWebGLBinding`, texture arrays for multiview), and `XRWebGLLayer` with 4x MSAA.
+    With `xr.layers`, WebXR Layers' quad, cylinder and equirect layers as the runtime's own compositor layers
+    (`createQuadLayer`, `createCylinderLayer`, `createEquirectLayer`, `getSubImage`): sampled once at the display's
+    resolution and re-projected at the display's rate whatever the page's frame rate, under or over the projection
+    layer in the order of `renderState.layers` (`apps/hello-layers` shows each).
   - **Input:** Touch controllers with gamepads and haptics, hand tracking with 25 joints, the hand's menu gesture;
     the input profile names the page sees are configurable (`xr.controllerProfiles`).
   - **Controller models:** with `xr.renderModels`, the runtime's own (`XR_EXT_render_model`) as
@@ -396,6 +400,7 @@ leaves one off carries none of its native code or permissions, and its page does
 | `xr.controllerProfiles` | Touch's | the WebXR input profiles the page sees for the controllers, most specific first |
 | `xr.sharedSpaces` | `false` | the `shared` feature and reference space: asks the runtime for colocation discovery and anchor sharing, and adds their two permissions to the manifest ([Shared spaces](#shared-spaces)) |
 | `xr.renderModels` | `false` | the runtime's own controller models (`XR_EXT_render_model`) as `XRFrame.getRenderModel(inputSource)` |
+| `xr.layers` | `false` | WebXR Layers' quad, cylinder and equirect layers as OpenXR compositor layers (cylinder and equirect where the runtime lists `XR_KHR_composition_layer_cylinder` / `_equirect2`). Off: `createQuadLayer` and `createCylinderLayer` throw `NotSupportedError` (three.js then draws its layers into the eye buffer) and there is no `createEquirectLayer`. `adb shell setprop debug.webxr.layers 1` (or `0`) overrides it |
 | `xr.srgbSwapchain` | `false` | an sRGB swapchain with alpha, drawn through RGBA8 texture views (runtimes with no RGBA8 swapchain and GL without `EXT_sRGB_write_control`) |
 | `xr.clearFrame` | `true` | clear the page's layer before each frame, as a browser does (one queued GL op per framebuffer): an `XRWebGLLayer`, and every framebuffer a projection layer's `colorTexture` is attached to (its depth too). three.js with depth sensing and Wonderland count on it. `false` opts out |
 | `xr.perf` | | CPU/GPU performance levels (`XR_EXT_performance_settings`): `{ enabled, start, adaptive, … }` |
@@ -510,7 +515,7 @@ ANGLE slice, plus 10 to 17 GB of checkouts. Each archive carries the licences of
 npm run test:runtime                                   # the JS runtime against fake natives (node --test)
 cmake -S host -B build-tests -G Ninja -DHOST_TESTS=ON && ninja -C build-tests
 # no Ninja on PATH? the SDK's: -DCMAKE_MAKE_PROGRAM="$(ls tools/sdk/android/cmake/*/bin/ninja)"
-for t in json_test loop_test audio_test image_test raster_test gl_queue_test render_models_test anchors_test camera_test storage_test video_test http_body_test; do build-tests/$t; done
+for t in json_test loop_test audio_test image_test raster_test gl_queue_test render_models_test anchors_test layers_test camera_test storage_test video_test http_body_test; do build-tests/$t; done
 node tools/test.mjs                                    # on a headset: every app in apps/ against its expected.png
 ```
 
@@ -530,7 +535,7 @@ host/        the native host (C++20, CMake): app/ core/ gl/ js/ xr/ audio/ img/ 
 runtime/     the browser surface in JavaScript (runtime/src) and its tests (runtime/test)
 android/     the Gradle shell that packs the native library, the runtime and the game into an APK
 apps/        test apps (hello-xr, hello-js, hello-rtc, hello-voice, hello-intl, hello-mic, hello-camera, hello-video,
-             hello-anchors, hello-persistent-anchors, hello-shared, hello-storage, hello-sw, hello-fetch,
+             hello-anchors, hello-persistent-anchors, hello-shared, hello-storage, hello-sw, hello-fetch, hello-layers,
              gl-bench) and the IWSDK benchmark scenes
 tools/       setup scripts, the builders (pack, mac, win, linux, ios), device, bridge, profile, test, bench
 licenses/    the licence texts of the third-party software the apps contain

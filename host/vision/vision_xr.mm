@@ -627,6 +627,13 @@ void OpenXrDevice::requestExit() { exitRequested_ = true; emu::requestClose(); }
 
 bool OpenXrDevice::requestRefreshRate(float hz) { return std::fabs(hz - rate_) < 0.5f; }
 bool OpenXrDevice::setFoveation(float) { return false; }
+// Compositor layers beside the projection layer: none here (the page keeps its own fallback).
+bool OpenXrDevice::auxSupported(int) const { return false; }
+int OpenXrDevice::createAuxLayer(const AuxLayerDesc&, uint32_t*) { return 0; }
+void OpenXrDevice::clearAuxLayer(int) {}
+void OpenXrDevice::destroyAuxLayer(int) {}
+void OpenXrDevice::setAuxOrder(const float*, int) {}
+void OpenXrDevice::destroyAuxLayers() {}
 std::string OpenXrDevice::perfLine() { return "vision"; }
 std::string OpenXrDevice::profileLine() { return "vision"; }
 

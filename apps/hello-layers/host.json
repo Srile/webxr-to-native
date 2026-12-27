@@ -1,0 +1,19 @@
+{
+  "app": {
+    "name": "hello-layers",
+    "package": "gg.dmnshd.webxrhost.hellolayers"
+  },
+  "mode": "js",
+  "web": {
+    "origin": "https://app.local",
+    "query": ""
+  },
+  "xr": {
+    "autoEnter": false,
+    "layers": true
+  },
+  "debug": {
+    "inspector": true,
+    "port": 9242
+  }
+}

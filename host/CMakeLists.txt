@@ -581,6 +581,9 @@ if(HOST_TESTS)
   add_executable(anchors_test tests/anchors_test.cpp xr/xr_anchors.cpp)
   target_include_directories(anchors_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_include_directories(anchors_test SYSTEM PRIVATE ${TP}/openxr/include)
+  # xr.layers: the checks a compositor layer's pose, shape and layout pass before they reach xrEndFrame.
+  add_executable(layers_test tests/layers_test.cpp)
+  target_include_directories(layers_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   # media.camera: the YUV conversion (NEON against the scalar arithmetic), the frame store and the test pattern.
   add_executable(camera_test tests/camera_test.cpp camera/camera.cpp core/loop.cpp)
   target_include_directories(camera_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
