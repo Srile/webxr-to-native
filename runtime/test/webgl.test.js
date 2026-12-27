@@ -450,6 +450,146 @@ test('an opaque texture re-attaches to the framebuffers it was attached to when 
   assert.equal(tex._attachments.length, 1, 'the record of where it sits is kept through the frame without an image')
 })
 
+// A page taking the XR swapchain image off its framebuffer (apps/hello-detach is the headset side of these).
+// The fake GL with the GL thread off: the bound framebuffer is asked of GL, so the fake follows the binds.
+function xrHost(glOpts) {
+  const r = host(glOpts)
+  let bound = 0
+  const realBind = r.gl.bindFramebuffer
+  r.gl.bindFramebuffer = function (t, name) { bound = name; return realBind.apply(this, arguments) }
+  r.gl.getParameter = (p) => (p === GL.DRAW_FRAMEBUFFER_BINDING || p === GL.READ_FRAMEBUFFER_BINDING ? bound : 0)
+  r.cleared = []
+  r.gl.clearFrame = (f, mask, alpha) => r.cleared.push(f)
+  r.cur = 7
+  r.tex = r.g.__hostOpaqueTexture(() => r.cur)
+  r.names = () => r.gl.calls.map(c => c[0])
+  // what `fn` sends to GL, as [name, ...args]
+  r.sent = (fn) => { r.gl.calls.length = 0; fn(); return r.gl.calls.slice() }
+  return r
+}
+const C0 = GL.COLOR_ATTACHMENT0, FBT = GL.FRAMEBUFFER
+
+test('detaching the XR swapchain image reaches GL as the page asked; its record stays, so the next frame attaches the image there again and clears it', () => {
+  const r = xrHost(), { ctx, tex } = r
+  const fbo = ctx.createFramebuffer(); ctx.bindFramebuffer(FBT, fbo)
+  ctx.framebufferTextureLayer(FBT, C0, tex, 0, 0)
+  ctx.framebufferTextureLayer(FBT, C0, tex, 0, 1)
+  assert.equal(tex._attachments.length, 1, 'one record per attachment point')
+  assert.equal(ctx._xrTex, tex); assert.equal(ctx._adreno, false)
+  assert.deepEqual(r.sent(() => ctx.framebufferTexture2D(FBT, C0, ctx.TEXTURE_2D, null, 0)), [['framebufferTexture2D', FBT, C0, ctx.TEXTURE_2D, 0, 0]], 'the detach is sent, and nothing with it on a driver without the hazard')
+  assert.equal(tex._attachments.length, 1, 'the record stays')
+  r.cur = 8
+  assert.deepEqual(r.sent(() => ctx._reattachOpaque(tex)).filter(c => c[0] === 'framebufferTextureLayer'), [['framebufferTextureLayer', FBT, C0, 8, 0, 1]], 'the next image is attached where the last one was')
+  ctx._clearOpaque(tex, 0)
+  assert.deepEqual(r.cleared, [fbo._name], 'and cleared there: a page that attaches and detaches every frame keeps the frame-start clear')
+  // the other ways to empty the point: all sent, the record stays
+  ctx.framebufferTextureLayer(FBT, C0, tex, 0, 0)
+  assert.deepEqual(r.sent(() => ctx.framebufferTextureLayer(FBT, C0, null, 0, 0)), [['framebufferTextureLayer', FBT, C0, 0, 0, 0]])
+  assert.deepEqual(r.sent(() => ctx.framebufferRenderbuffer(FBT, C0, ctx.RENDERBUFFER, null)), [['framebufferRenderbuffer', FBT, C0, ctx.RENDERBUFFER, 0]])
+  const dead = ctx.createTexture(); ctx.deleteTexture(dead)
+  assert.deepEqual(r.sent(() => ctx.framebufferTexture2D(FBT, C0, ctx.TEXTURE_2D, dead, 0)), [['framebufferTexture2D', FBT, C0, ctx.TEXTURE_2D, 0, 0]], 'a deleted texture is name 0')
+  const mv = ctx.getExtension('OVR_multiview2'), ms = ctx.getExtension('WEBGL_multisampled_render_to_texture')
+  assert.ok(mv && ms)
+  assert.deepEqual(r.sent(() => mv.framebufferTextureMultiviewOVR(FBT, C0, null, 0, 0, 2)), [['framebufferTextureMultiviewOVR', FBT, C0, 0, 0, 0, 2]])
+  assert.deepEqual(r.sent(() => mv.framebufferTextureMultisampleMultiviewOVR(FBT, C0, null, 0, 4, 0, 2)), [['framebufferTextureMultisampleMultiviewOVR', FBT, C0, 0, 0, 4, 0, 2]])
+  assert.deepEqual(r.sent(() => ms.framebufferTexture2DMultisampleEXT(FBT, C0, ctx.TEXTURE_2D, null, 0, 4)), [['framebufferTexture2DMultisampleEXT', FBT, C0, ctx.TEXTURE_2D, 0, 0, 4]])
+  assert.equal(tex._attachments.length, 1)
+  // detach, then delete (the ordinary teardown): both sent, the record goes with the framebuffer
+  assert.deepEqual(r.sent(() => { ctx.framebufferTextureLayer(FBT, C0, null, 0, 0); ctx.deleteFramebuffer(fbo) }).map(c => c[0]), ['framebufferTextureLayer', 'deleteFramebuffer'])
+  assert.equal(tex._attachments.length, 0); assert.equal(fbo._name, 0)
+  r.cur = 9; r.cleared.length = 0
+  assert.deepEqual(r.sent(() => { ctx._reattachOpaque(tex); ctx._clearOpaque(tex, 0) }), [], 'nothing is attached to, or cleared on, a freed name')
+  assert.deepEqual(r.cleared, [])
+})
+
+test('something else put where the XR swapchain image was takes the record with it; a deleted framebuffer too', () => {
+  const r = xrHost(), { ctx, tex } = r
+  const fbo = ctx.createFramebuffer(), other = ctx.createFramebuffer()
+  ctx.bindFramebuffer(FBT, other); ctx.framebufferTexture2D(FBT, C0, ctx.TEXTURE_2D, tex, 0)
+  ctx.bindFramebuffer(FBT, fbo); ctx.framebufferTexture2D(FBT, C0, ctx.TEXTURE_2D, tex, 0)
+  assert.equal(tex._attachments.length, 2)
+  // another attachment point, the image attached again: the records hold
+  ctx.framebufferTexture2D(FBT, ctx.DEPTH_ATTACHMENT, ctx.TEXTURE_2D, ctx.createTexture(), 0)
+  ctx.framebufferRenderbuffer(FBT, ctx.DEPTH_ATTACHMENT, ctx.RENDERBUFFER, ctx.createRenderbuffer())
+  ctx.framebufferTexture2D(FBT, C0, ctx.TEXTURE_2D, tex, 0)
+  assert.equal(tex._attachments.length, 2)
+  // the page's own texture in its place: sent, and the next frame leaves it there
+  const own = ctx.createTexture()
+  assert.deepEqual(r.sent(() => ctx.framebufferTexture2D(FBT, C0, ctx.TEXTURE_2D, own, 0)), [['framebufferTexture2D', FBT, C0, ctx.TEXTURE_2D, own._name, 0]])
+  assert.deepEqual(tex._attachments.map(a => a.fbo), [other._name])
+  r.cur = 8
+  assert.deepEqual(r.sent(() => ctx._reattachOpaque(tex)).filter(c => c[0] === 'framebufferTexture2D'), [['framebufferTexture2D', FBT, C0, ctx.TEXTURE_2D, 8, 0]], 'only the other framebuffer gets the new image')
+  // a renderbuffer in its place
+  ctx.framebufferTexture2D(FBT, C0, ctx.TEXTURE_2D, tex, 0)
+  assert.equal(tex._attachments.length, 2)
+  const rb = ctx.createRenderbuffer()
+  r.cur = rb._name  // renderbuffer and texture names are separate: the two may be the same number
+  ctx.framebufferRenderbuffer(FBT, C0, ctx.RENDERBUFFER, rb)
+  assert.deepEqual(tex._attachments.map(a => a.fbo), [other._name])
+  // deleting a framebuffer that holds the image: one call, as for any other, and nothing re-attaches to the freed name
+  ctx.framebufferTexture2D(FBT, C0, ctx.TEXTURE_2D, tex, 0)
+  const freed = fbo._name
+  assert.deepEqual(r.sent(() => ctx.deleteFramebuffer(fbo)), [['deleteFramebuffer', freed]])
+  assert.deepEqual(tex._attachments.map(a => a.fbo), [other._name]); assert.equal(fbo._name, 0)
+  assert.deepEqual(r.sent(() => ctx.deleteFramebuffer(ctx.createFramebuffer())).map(c => c[0]), ['createFramebuffer', 'deleteFramebuffer'])
+  // the session over (webxr/index.js clears the field): the context is as it was before one
+  ctx._xrTex = null
+  ctx.bindFramebuffer(FBT, other)
+  assert.deepEqual(r.sent(() => ctx.framebufferTexture2D(FBT, C0, ctx.TEXTURE_2D, own, 0)).map(c => c[0]), ['framebufferTexture2D'])
+  assert.equal(tex._attachments.length, 1, 'its records are no longer looked at')
+})
+
+// Quest 3 (Adreno 740, Horizon OS v210) with fixed foveation on the swapchain: a framebuffer whose XR image is detached
+// while draws into it are unflushed takes the driver down at the runtime's next fence sync (SIGSEGV under xrEndFrame).
+// A flush first is enough; deleting the framebuffer, or putting another texture there, never crashed.
+test('on Adreno a flush goes ahead of every call that empties the point holding the XR swapchain image, and of nothing else', () => {
+  const r = xrHost({ renderer: 'Adreno (TM) 740' }), { ctx, tex } = r
+  assert.equal(ctx._adreno, true)
+  const mv = ctx.getExtension('OVR_multiview2'), ms = ctx.getExtension('WEBGL_multisampled_render_to_texture')
+  const fbo = ctx.createFramebuffer(), plain = ctx.createFramebuffer(), own = ctx.createTexture()
+  ctx.bindFramebuffer(FBT, plain); ctx.framebufferTexture2D(FBT, C0, ctx.TEXTURE_2D, own, 0)
+  assert.deepEqual(r.sent(() => ctx.framebufferTexture2D(FBT, C0, ctx.TEXTURE_2D, null, 0)).map(c => c[0]), ['framebufferTexture2D'], 'no XR image attached yet: as ever')
+  ctx.bindFramebuffer(FBT, fbo)
+  const forms = [
+    ['framebufferTexture2D', (t) => ctx.framebufferTexture2D(FBT, C0, ctx.TEXTURE_2D, t, 0), 4],
+    ['framebufferTextureLayer', (t) => ctx.framebufferTextureLayer(FBT, C0, t, 0, 1), 3],
+    ['framebufferTexture2DMultisampleEXT', (t) => ms.framebufferTexture2DMultisampleEXT(FBT, C0, ctx.TEXTURE_2D, t, 0, 4), 4],
+    ['framebufferTextureMultiviewOVR', (t) => mv.framebufferTextureMultiviewOVR(FBT, C0, t, 0, 0, 2), 3],
+    ['framebufferTextureMultisampleMultiviewOVR', (t) => mv.framebufferTextureMultisampleMultiviewOVR(FBT, C0, t, 0, 4, 0, 2), 3],
+  ]
+  for (const [name, attach, texArg] of forms) {
+    assert.deepEqual(r.sent(() => attach(tex)).map(c => c[0]), [name], name + ': attaching the image is one call')
+    const calls = r.sent(() => attach(null))
+    assert.deepEqual(calls.map(c => c[0]), ['flush', name], name + ': flushed, then detached')
+    assert.equal(calls[1][texArg], 0, 'and the detach is the real one')
+    assert.equal(tex._attachments.length, 1)
+  }
+  forms[0][1](tex)
+  assert.deepEqual(r.sent(() => ctx.framebufferRenderbuffer(FBT, C0, ctx.RENDERBUFFER, null)), [['flush'], ['framebufferRenderbuffer', FBT, C0, ctx.RENDERBUFFER, 0]])
+  forms[0][1](tex)
+  const dead = ctx.createTexture(); ctx.deleteTexture(dead)
+  assert.deepEqual(r.sent(() => forms[0][1](dead)), [['flush'], ['framebufferTexture2D', FBT, C0, ctx.TEXTURE_2D, 0, 0]], 'a deleted texture detaches too')
+  // not for these: another point, another framebuffer, another texture in its place, a deleted framebuffer
+  forms[0][1](tex)
+  assert.deepEqual(r.sent(() => ctx.framebufferRenderbuffer(FBT, ctx.DEPTH_ATTACHMENT, ctx.RENDERBUFFER, null)).map(c => c[0]), ['framebufferRenderbuffer'])
+  ctx.bindFramebuffer(FBT, plain)
+  assert.deepEqual(r.sent(() => ctx.framebufferTexture2D(FBT, C0, ctx.TEXTURE_2D, null, 0)).map(c => c[0]), ['framebufferTexture2D'])
+  ctx.bindFramebuffer(FBT, fbo)
+  assert.deepEqual(r.sent(() => forms[0][1](own)).map(c => c[0]), ['framebufferTexture2D'])
+  forms[0][1](tex)
+  assert.deepEqual(r.sent(() => ctx.deleteFramebuffer(fbo)).map(c => c[0]), ['deleteFramebuffer'], 'attach, draw, delete: no flush (it never crashed)')
+  // detach, then delete: the flush belongs to the detach
+  const second = ctx.createFramebuffer(); ctx.bindFramebuffer(FBT, second); forms[0][1](tex)
+  assert.deepEqual(r.sent(() => { forms[0][1](null); ctx.deleteFramebuffer(second) }).map(c => c[0]), ['flush', 'framebufferTexture2D', 'deleteFramebuffer'])
+  // a frame with no image: the runtime's own re-attach is a detach of every record
+  const third = ctx.createFramebuffer(); ctx.bindFramebuffer(FBT, third); forms[0][1](tex)
+  r.cur = 0
+  const none = r.sent(() => ctx._reattachOpaque(tex)).map(c => c[0])
+  assert.equal(none[0], 'flush'); assert.equal(none.filter(n => n === 'flush').length, 1); assert.ok(none.includes('framebufferTexture2D'))
+  r.cur = 8
+  assert.ok(!r.sent(() => ctx._reattachOpaque(tex)).some(c => c[0] === 'flush'), 'a new image over the old one is no detach')
+})
+
 test('an opaque texture: an MSRTT attachment re-attaches per frame too, and each frame every framebuffer it sits on is cleared once (colour, depth, stencil, alpha 0)', () => {
   const { g, gl, ctx } = host()
   let cur = 7

@@ -14,6 +14,7 @@ and every event. Its host contract is `node_modules/iwer/lib/host/types.d.ts` an
 | `input.js` | the native input record → IWER's per-hand `XRHostInputState` (controllers, hands, the vision gaze) |
 | `scene.js` | the native scene list and pose record → `NativePlane` / `NativeMesh` for `getPlanes` / `getMeshes` |
 | `anchors.js` | anchors, persistent anchors and the `shared` reference space over native's spatial anchors: the page-facing methods on IWER's classes, and the bridge that places their spaces every frame |
+| `layers.js` | host.json `xr.layers`: the host side of IWER's quad and cylinder layers (`beginSwapchain({ layer })`, `getLayerColorTexture`, `submitLayers`, `releaseSwapchain`) over native compositor layers, and `XREquirectLayer` / `createEquirectLayer`, which IWER lacks |
 | `layer-target.js` | the framebuffer behind an `XRWebGLLayer`, in place of IWER's: 4x multisampled, sRGB-correct, the host's depth texture |
 | `record.js` | the FIXED frame / input / scene / anchor record layouts native writes (`F`, `I`, `S`, `A`) |
 | `math.js` | mat4 helpers over typed arrays (scene poses) |
@@ -89,10 +90,48 @@ Steady frames allocate nothing on the host side; IWER's host path allocates abou
   read back on the JS thread. On by default, as a browser clears it: three.js never clears in a session with depth
   sensing (no background pass) and Wonderland's opaque passes never clear depth; `xr.clearFrame: false` opts out. The
   same goes for projection layers: each frame every framebuffer the opaque `colorTexture` is attached to (MSRTT
-  included) is cleared, colour, depth and stencil, right after it is re-attached (`context.js _clearOpaque`).
+  included) is cleared, colour, depth and stencil, right after it is re-attached (`context.js _clearOpaque`). A
+  page that detaches the texture after drawing still gets both the next frame (its detach is real, the record of
+  where it was stays); one that puts something else on the point, or deletes the framebuffer, ends them there.
+  On Adreno the detach is preceded by a flush (webgl/README.md, driver workarounds; `apps/hello-detach`).
 
 - `XRWebGLBinding` (a subclass of IWER's `XRHostWebGLBinding`): a `'texture'` projection layer gets the host's
   depth texture as `depthStencilTexture` (vision) and, with one view, one sub-image over the whole image.
+- Compositor layers beside the projection layer (`layers.js`; host.json `xr.layers`, off by default; native:
+  `host/xr/openxr_device.cpp` `createAuxLayer`, `XrCompositionLayerQuad`, `XR_KHR_composition_layer_cylinder`,
+  `XR_KHR_composition_layer_equirect2`). The runtime composites such a layer on every display refresh from the
+  last submitted frame, at the head's newest pose, whatever the page's frame rate, and samples it once.
+  - The layers are IWER's (`iwer/lib/host/content-layers.js`): `createQuadLayer` / `createCylinderLayer` /
+    `getSubImage`, mono and stereo layouts (`stereo-left-right`, `stereo-top-bottom`, `stereo` in a texture
+    array), `isStatic`, `needsRedraw`, `blendTextureSourceAlpha` (default true), the pose carried into the base
+    space every frame (a layer whose space or transform gives no finite pose is left out of that frame). This
+    host gives the backend IWER's layer hooks only when `__native.xr.caps().quadLayers` says native has them;
+    without them IWER throws `NotSupportedError`, as before.
+  - `XREquirectLayer` / `createEquirectLayer` are the host's (IWER has none): an IWER content layer made through
+    IWER's own `create` with the kind `'equirect'`, its prototype set to `XREquirectLayer`, with `radius`,
+    `centralHorizontalAngle`, `upperVerticalAngle` and `lowerVerticalAngle`. `NotSupportedError` where the
+    runtime has no `XR_KHR_composition_layer_equirect2`.
+  - One texture per layer for its life (`getLayerColorTexture`), made by native in the page's `colorFormat`
+    (`RGBA8` by default, or `SRGB8_ALPHA8`; anything else is `NotSupportedError`), drawn by upload or through a
+    framebuffer. At the submit of a frame in which the page called `getSubImage`, native copies it byte for byte
+    (`glCopyImageSubData`) into the next image of the layer's sRGB swapchain: nothing waits on the GL thread
+    while the page draws, no image stays acquired between frames, and sRGB-encoded bytes are decoded once, by
+    the compositor. `clearOnAccess` is one queued native clear on the frame's first access (IWER's own, through
+    the page's context, is turned off: it reads state back every frame). The page cannot delete the texture.
+  - `submitLayers` → `__native.xr.setLayers(Float32Array, count)`: one record of 16 floats per layer, back to
+    front (`host/xr/xr_layer_record.h`), sent when it changed or a layer was drawn; the projection layer alone
+    sends nothing (native's default). The order of `renderState.layers` is the compositor's: a layer listed
+    before the projection layer is under it, and the projection layer is then blended by its alpha (three.js
+    lists its layers first and draws a hole of alpha 0 where each shows); passthrough stays under everything.
+    A layer drawn in a frame that does not list it yet gets its picture and is shown from the frame that does.
+  - A layer may be made before the projection layer (a loading picture): XR frames start with the first layer,
+    and the layers outlive the projection swapchain. They end with the session (`__native.xr.end`); `destroy()`
+    frees a native swapchain two submitted frames after the layer left the list.
+  - Native leaves a layer out of a frame, and says so once, when its pose, shape or layout is not valid (not
+    finite, a zero quaternion, a size of 0): one such layer in `xrEndFrame` fails the whole frame. Limits: 8
+    layers, an image no larger than the system's maximum, 40 million texels in all.
+  - Not implemented: mip levels, depth, `XRMediaBinding`, cube layers, the `redraw` event (the content is never
+    lost), `opacity`, `forceMonoPresentation`.
 - `XRSession.prototype.initiateRoomCapture` (Meta's room setup) → `__native.xr.requestSceneCapture()`, resolved
   by the `'scenecapture'` event.
 - Anchors (`anchors.js`; host/xr/xr_anchors.h). IWER has `XRAnchor` and the session's anchor sets but emulates

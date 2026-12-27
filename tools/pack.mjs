@@ -48,6 +48,11 @@ const sharedSpaces = cfg.xr?.sharedSpaces === true && !phone
 if (app.metaAppId != null && (typeof app.metaAppId !== 'string' || !/^[0-9]+$/.test(app.metaAppId))) { console.error(`app.metaAppId must be a string of digits ("${app.metaAppId}"), as the Developer Dashboard shows it`); process.exit(2) }
 const metaPlatform = !phone && app.metaAppId != null
 const metaLoader = join(root, 'third_party/ovr_platform_android/lib/arm64-v8a/libovrplatformloader.so')
+// navigator.horizon.rateAndReview (host.json platform.rateAndReview): the store's rating prompt is a request of
+// Horizon OS's platform client core, which the OS lends only to an app whose manifest declares it
+// (android/app/src/metaplatform). The host reads the same key to bind the native.
+const rateAndReview = metaPlatform && cfg.platform?.rateAndReview === true
+if (cfg.platform?.rateAndReview === true && !metaPlatform) console.warn('pack: platform.rateAndReview needs app.metaAppId (and a Quest build); the page finds no navigator.horizon.rateAndReview')
 // app.cloudBackup: Android Auto Backup of the app's files (localStorage, IndexedDB, the game's saves), which Meta
 // Cloud Backup syncs between a person's headsets. Off by default: a store build opts in.
 const cloudBackup = app.cloudBackup === true && !phone
@@ -64,6 +69,17 @@ function writeBackupRules() {
   writeFileSync(join(xml, 'host_backup_rules.xml'), `<?xml version="1.0" encoding="utf-8"?>\n<!-- Android 11 and lower. Written by tools/pack.mjs. -->\n<full-backup-content>\n${rules}</full-backup-content>\n`)
   writeFileSync(join(xml, 'host_data_extraction_rules.xml'), `<?xml version="1.0" encoding="utf-8"?>\n<!-- Android 12 and later. Written by tools/pack.mjs. -->\n<data-extraction-rules>\n  <cloud-backup>\n${rules.replace(/^    /gm, '      ')}  </cloud-backup>\n  <device-transfer>\n${rules.replace(/^    /gm, '      ')}  </device-transfer>\n</data-extraction-rules>\n`)
 }
+// Android refuses plain http to every host: the http:// origins network.allow names (a dev server, `adb reverse`) get
+// an exception, each host by name, as tools/ios.mjs gives them one from App Transport Security. Without such an origin
+// the APK has no network security config at all (android/app/src/cleartext/AndroidManifest.xml is not merged).
+const cleartextHosts = [...new Set((Array.isArray(cfg.network?.allow) ? cfg.network.allow : []).filter(a => typeof a === 'string' && a.startsWith('http://')).map(a => { try { return new URL(a).hostname.replace(/^\[|\]$/g, '') } catch { return '' } }).filter(h => /^[A-Za-z0-9.:_-]+$/.test(h)))]
+function writeNetworkSecurityConfig() {
+  const xml = join(root, 'android/app/build/host-res/xml'), file = join(xml, 'host_network_security.xml')
+  rmSync(file, { force: true })  // none left from another game's build
+  if (!cleartextHosts.length) return
+  mkdirSync(xml, { recursive: true })
+  writeFileSync(file, `<?xml version="1.0" encoding="utf-8"?>\n<!-- Written by tools/pack.mjs: plain http to the http:// origins of host.json network.allow. -->\n<network-security-config>\n  <domain-config cleartextTrafficPermitted="true">\n${cleartextHosts.map(h => `    <domain includeSubdomains="false">${h}</domain>\n`).join('')}  </domain-config>\n</network-security-config>\n`)
+}
 // Intl (WP-24): js.intl links V8 with ICU (third_party/v8-intl) in place of the stock Android V8, which has none.
 const intl = opt('--stage') ? cfg.js?.intl === true : ensureV8Intl(cfg)
 // Video elements: VP9/VP8 through libvpx (host.json video.elements); native decoding and <video> playback. The APK
@@ -73,6 +89,9 @@ if (video && !opt('--stage')) ensureVideoLibrary(cfg)
 // IndexedDB + Cache API over SQLite (WP-26): only built into a game whose host.json storage asks for either.
 const storage = wantsStorage(cfg)
 if (storage && !opt('--stage')) ensureStorageSources(cfg)
+// android.nonBlockingLifecycle: the Quest activity enters through host/android/quest_entry.cpp, whose callbacks do not
+// hold Android's UI thread for the host thread (the manifest's android.app.func_name); the default is the stock glue's.
+const nonBlockingLifecycle = cfg.android?.nonBlockingLifecycle === true && !phone
 // app.orientation: landscape, portrait, or any (follows the phone, respecting its rotation lock).
 const orientation = { landscape: 'userLandscape', portrait: 'userPortrait', any: 'fullUser' }[app.orientation ?? 'landscape'] ?? 'userLandscape'
 
@@ -228,13 +247,14 @@ if (cfg.steam?.lib) {
 
 // 3. gradle
 writeBackupRules()
+writeNetworkSecurityConfig()
 const task = release ? 'assembleRelease' : 'assembleDebug'
 const versionCode = app.versionCode ?? Math.floor(Date.now() / 60000) % 2000000000
-const gradleArgs = [task, `-Phost.package=${pkg}`, `-Phost.appName=${name}`, `-Phost.versionCode=${versionCode}`, `-Phost.versionName=${appVersion(cfg, cfgPath)}`, `-Phost.osSplash=${osSplash}`, `-Phost.formFactor=${phone ? 'phone' : 'quest'}`, `-Phost.orientation=${orientation}`, `-Phost.webrtc=${webrtc}`, `-Phost.canvasText=${canvasText}`, `-Phost.svg=${svg}`, `-Phost.microphone=${microphone}`, `-Phost.camera=${camera}`, `-Phost.sharedSpaces=${sharedSpaces}`, `-Phost.intl=${intl}`, `-Phost.storage=${storage}`, `-Phost.video=${video}`, `-Phost.metaPlatform=${metaPlatform}`, `-Phost.cloudBackup=${cloudBackup}`, '--console=plain', '-q']
+const gradleArgs = [task, `-Phost.package=${pkg}`, `-Phost.appName=${name}`, `-Phost.versionCode=${versionCode}`, `-Phost.versionName=${appVersion(cfg, cfgPath)}`, `-Phost.osSplash=${osSplash}`, `-Phost.formFactor=${phone ? 'phone' : 'quest'}`, `-Phost.orientation=${orientation}`, `-Phost.webrtc=${webrtc}`, `-Phost.canvasText=${canvasText}`, `-Phost.svg=${svg}`, `-Phost.microphone=${microphone}`, `-Phost.camera=${camera}`, `-Phost.sharedSpaces=${sharedSpaces}`, `-Phost.intl=${intl}`, `-Phost.storage=${storage}`, `-Phost.video=${video}`, `-Phost.metaPlatform=${metaPlatform}`, `-Phost.rateAndReview=${rateAndReview}`, `-Phost.cloudBackup=${cloudBackup}`, `-Phost.cleartext=${cleartextHosts.length > 0}`, `-Phost.nonBlockingLifecycle=${nonBlockingLifecycle}`, '--console=plain', '-q']
 const gradleBat = join(root, 'android/gradlew.bat')
 const gradle = process.platform === 'win32' && existsSync(gradleBat) ? gradleBat : existsSync(join(root, 'android/gradlew')) ? join(root, 'android/gradlew') : join(env.ANDROID_HOME ? dirname(dirname(env.ANDROID_HOME)) : root, 'sdk/gradle-8.9/bin/gradle')
 if (!existsSync(join(root, 'android/local.properties'))) writeFileSync(join(root, 'android/local.properties'), `sdk.dir=${(env.ANDROID_HOME ?? '').replace(/\\/g, '/')}\n`)
-console.log(`gradle ${task} package=${pkg}${phone ? ' (phone)' : ''}${webrtc ? ' +webrtc' : ''}${canvasText ? ' +canvasText' : ''}${svg ? ' +svg' : ''}${microphone ? ' +microphone' : ''}${camera ? ' +camera' : ''}${sharedSpaces ? ' +sharedSpaces' : ''}${intl ? ' +intl' : ''}${storage ? ' +storage' : ''}${video ? ' +video' : ''}${metaPlatform ? ' +metaPlatform' : ''}${cloudBackup ? ' +cloudBackup' : ''}`)
+console.log(`gradle ${task} package=${pkg}${phone ? ' (phone)' : ''}${webrtc ? ' +webrtc' : ''}${canvasText ? ' +canvasText' : ''}${svg ? ' +svg' : ''}${microphone ? ' +microphone' : ''}${camera ? ' +camera' : ''}${sharedSpaces ? ' +sharedSpaces' : ''}${intl ? ' +intl' : ''}${storage ? ' +storage' : ''}${video ? ' +video' : ''}${metaPlatform ? ' +metaPlatform' : ''}${rateAndReview ? ' +rateAndReview' : ''}${cloudBackup ? ' +cloudBackup' : ''}${cleartextHosts.length ? ` +http (${cleartextHosts.join(', ')})` : ''}${nonBlockingLifecycle ? ' +nonBlockingLifecycle' : ''}`)
 // gradlew.bat is the Windows entry. cmd splits on spaces, so quote those args (the app name).
 const gradleCmd = process.platform === 'win32' ? gradleArgs.map(a => /[\s"]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a) : gradleArgs
 const r = spawnSync(gradle, gradleCmd, { cwd: join(root, 'android'), env, stdio: 'inherit', shell: process.platform === 'win32' })

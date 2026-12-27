@@ -181,6 +181,8 @@ list. DELETE_STATUS, VALIDATE_STATUS, ATTACHED_SHADERS, `getUniform`, `getAttach
 still ask GL; so does the info log after `validateProgram`. The host logs the first XR frame's syncs
 (`first xr frame: N gl-thread syncs (callers)`; the bridge's `stats` has `firstXrSyncs`).
 
+Names read back from `getActiveUniform`, `getActiveAttrib`, `getUniform`, `getActiveUniformBlockName`, `getTransformFeedbackVarying`, and `collectProgram` are never sized from the driver's max-length query alone (`host/core/gl_names.h`): the buffer starts at 1024 bytes and grows while the driver fills it, so a driver that answers `GL_ACTIVE_*_MAX_LENGTH` of 0 or too short still returns complete names (logged once per call site).
+
 Multi-draw has two paths. **Indirect** (GL_EXT_multi_draw_indirect +
 GL_EXT_base_instance, ES 3.1; host.json `gl.multiDrawIndirect`, default on):
 `multidraw.js` builds the DrawElements/DrawArraysIndirectCommand records from
@@ -316,6 +318,25 @@ or drops a colour blit with nothing to read or write (the driver crashes otherwi
 re-attaches the renderbuffer in the bound draw / read framebuffers (crbug.com/696126: the old storage stays
 attached). The two C++ ones are wired through `webgl_table.py` `CALL_AS` / `AFTER`, so the GL thread's decoder and
 both direct paths take them.
+
+Ours, found on the Quest 3 (Adreno 740, Horizon OS v210) with `apps/hello-detach`: with fixed foveation on the
+swapchain, emptying a framebuffer's attachment point that holds the XR swapchain image while draws or a clear into
+it are unflushed crashes the driver at the runtime's next fence sync (SIGSEGV in `libGLESv2_adreno.so` under
+`xrEndFrame`). It happens with a null texture in every attach form (`framebufferTexture2D`, `…TextureLayer`,
+`…Texture2DMultisampleEXT`, `…TextureMultiviewOVR`, `…TextureMultisampleMultiviewOVR`), with
+`framebufferRenderbuffer(…, null)` and with a deleted texture, GL thread on, off or pipelined; not with foveation
+off, not after a `flush`, not when the framebuffer is deleted instead, not when another texture takes the point.
+So on Adreno (`_adreno`, from `GL_RENDERER`) `_beforeAttach` (context.js) sends a `flush` ahead of such a call,
+and ahead of the runtime's own re-attach in a frame that has no image; the call itself goes to GL as the page
+made it, so what the page reads back (`checkFramebufferStatus`, `getFramebufferAttachmentParameter`) is GL's
+state. Other drivers get no flush.
+
+The records of where the XR image is attached (`_noteAttach`; the pipelined list `g_xrAttach` in
+`host/gl/webgl_bind.cpp` mirrors them) follow the page: a point the page emptied keeps its record, so the next
+frame attaches the new image there and clears it (a page that attaches and detaches every frame keeps the
+frame-start clear); a point given another texture or a renderbuffer loses it, and so does a deleted framebuffer
+(its name is free for the next one). `_xrTex` is the session's opaque texture, set by the first attach and
+cleared when the session ends.
 
 ## Deliberately not done
 

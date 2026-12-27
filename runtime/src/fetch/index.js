@@ -163,8 +163,21 @@ export class Request extends Body {
     this.url = isReq ? input.url : new URL(String(input), baseURL()).href
     this.method = String(init.method ?? (isReq ? input.method : 'GET')).toUpperCase(); this.headers = new Headers(init.headers ?? (isReq ? input.headers : undefined))
     this.mode = init.mode ?? 'cors'; this.credentials = init.credentials ?? 'same-origin'; this.cache = init.cache ?? 'default'; this.redirect = init.redirect ?? 'follow'; this.referrer = 'about:client'; this.integrity = init.integrity ?? ''; this.keepalive = !!init.keepalive; this.signal = init.signal ?? (isReq ? input.signal : null) ?? new AbortController().signal; this.destination = ''
-    this._initBody(init.body ?? (isReq ? input._body : null)); if (this._ctype && !this.headers.has('content-type')) this.headers.set('content-type', this._ctype) }
-  clone() { return new Request(this, { body: this._body }) }
+    // Without a body of its own the new Request takes the input's over, bytes or stream, and the input counts as
+    // used from then on (Fetch: its body is handed on); an input whose body was read already cannot give one.
+    let body = init.body
+    if (body == null && isReq && (input._body != null || input._stream)) {
+      if (input._bodyUsed || input._stream?.locked) throw new TypeError('Request: the body of the input Request was used already')
+      body = input._stream ?? input._body; input._bodyUsed = true
+    }
+    this._initBody(body); if (this._ctype && !this.headers.has('content-type')) this.headers.set('content-type', this._ctype) }
+  // A stream body is teed: one branch stays here, the clone reads the other.
+  clone() {
+    if (this._bodyUsed || this._stream?.locked) throw new TypeError('Request.clone: the body was used already')
+    let body = this._body
+    if (this._stream) { const [mine, theirs] = this._stream.tee(); this._stream = mine; body = theirs }
+    return new Request(this, { body })
+  }
 }
 export class Response extends Body {
   constructor(body = null, init = {}) { super(); this.status = init.status ?? 200; this.statusText = init.statusText ?? ''; this.headers = new Headers(init.headers); this.type = init.type ?? 'basic'; this.url = init.url ?? ''; this.redirected = false
@@ -195,10 +208,14 @@ export function installFetch(g) {
   // fetched from web.origin over the network (it must be in network.allow).
   const remote = (Array.isArray(n.config?.web?.remote) ? n.config.web.remote : []).filter((p) => typeof p === 'string' && p.startsWith('/'))
   const packed = (url, origin) => !remote.length || !remote.some((p) => url.slice(origin.length).startsWith(p))
-  g.fetch = function fetch(input, init = {}) {
-    const req = input instanceof Request && !init.body ? input : new Request(input, init)
+  g.fetch = function fetch(input, init) {
     return new Promise((resolve, reject) => {
-      if (req.signal?.aborted) return reject(abortError())
+      // A Request passed with an init is wrapped in a new one that carries the init's signal and headers (and takes the
+      // body over); built in here, what the constructor throws (a bad URL, a body used already) rejects the promise.
+      const req = input instanceof Request && (!init || Object.keys(init).length === 0) ? input : new Request(input, init ?? undefined)
+      const signal = req.signal
+      const abortReason = () => signal?.reason !== undefined ? signal.reason : abortError()
+      if (signal?.aborted) return reject(abortReason())
       const url = req.url
       if (url.startsWith('blob:')) { const obj = lookupObjectURL(url); if (!obj) return reject(new TypeError(`Failed to fetch: ${url}`)); return resolve(new Response(obj, { status: 200, url, headers: { 'content-type': obj.type || 'application/octet-stream', 'content-length': String(obj.size) } })) }
       if (url.startsWith('data:')) { try { const m = /^data:([^,]*?)(;base64)?,(.*)$/s.exec(url); const type = m[1] || 'text/plain;charset=US-ASCII'; const raw = m[2] ? Uint8Array.from(atob(m[3]), c => c.charCodeAt(0)) : encodeUtf8(decodeURIComponent(m[3])); return resolve(new Response(raw, { status: 200, url, headers: { 'content-type': type } })) } catch (e) { return reject(new TypeError(`Failed to fetch data URL`)) } }
@@ -214,14 +231,24 @@ export function installFetch(g) {
         if (req.method !== 'HEAD') r._body = new Uint8Array(bytes)
         return resolve(r)
       }
+      let settled = false
+      const cleanup = () => { if (typeof signal?.removeEventListener === 'function') signal.removeEventListener('abort', onAbort) }
+      const onAbort = () => { if (settled) return; settled = true; cleanup(); reject(abortReason()) }
+      const finishResolve = (v) => { if (settled) return; settled = true; cleanup(); resolve(v) }
+      const finishReject = (e) => { if (settled) return; settled = true; cleanup(); reject(e) }
+      if (typeof signal?.addEventListener === 'function') signal.addEventListener('abort', onAbort, { once: true })
       const headers = [...req.headers.entries()]
       // finalUrl: the URL that answered once the host followed any redirects (each hop checked against network.allow).
-      const send = (body) => n.net.fetch(req.method, url, headers, body, (status, statusText, hdrs, bodyBuf, error, finalUrl) => {
-        if (error) { n.log(2, `fetch failed ${url}: ${error}`); return reject(new TypeError(`Failed to fetch: ${error}`)) }
-        const at = finalUrl || url
-        const r = new Response(status === 204 || status === 304 || req.method === 'HEAD' ? null : bodyBuf, { status, statusText, headers: hdrs, url: at }); r.type = originOf(at) === origin ? 'basic' : 'cors'; r.redirected = at !== url; resolve(r)
-      })
-      if (req._body || req._stream) req._bytes().then(b => send(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength)), reject); else send(null)
+      const send = (body) => {
+        if (settled) return
+        n.net.fetch(req.method, url, headers, body, (status, statusText, hdrs, bodyBuf, error, finalUrl) => {
+          if (settled) return
+          if (error) { n.log(2, `fetch failed ${url}: ${error}`); return finishReject(new TypeError(`Failed to fetch: ${error}`)) }
+          const at = finalUrl || url
+          const r = new Response(status === 204 || status === 304 || req.method === 'HEAD' ? null : bodyBuf, { status, statusText, headers: hdrs, url: at }); r.type = originOf(at) === origin ? 'basic' : 'cors'; r.redirected = at !== url; finishResolve(r)
+        })
+      }
+      if (req._body || req._stream) req._bytes().then(b => send(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength)), finishReject); else send(null)
     })
   }
   const abortError = () => { const e = new Error('The operation was aborted.'); e.name = 'AbortError'; return e }

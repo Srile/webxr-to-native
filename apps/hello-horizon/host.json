@@ -1,0 +1,8 @@
+{
+  "app": { "name": "hello-horizon", "package": "gg.dmnshd.webxrhost.hellohorizon", "metaAppId": "1234567890123456" },
+  "platform": { "rateAndReview": true },
+  "mode": "js",
+  "web": { "origin": "https://app.local", "query": "" },
+  "xr": { "autoEnter": false },
+  "debug": { "inspector": true, "port": 9251 }
+}

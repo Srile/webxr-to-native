@@ -12,7 +12,7 @@ export function fakeGL(opts = {}) {
   const gl = {
     calls,
     extensions() { return extensions },
-    getString(name) { calls.push(['getString', name]); return name === 0x1F00 ? 'FakeVendor' : name === 0x1F01 ? 'FakeRenderer' : name === 0x1F02 ? version : null },
+    getString(name) { calls.push(['getString', name]); return name === 0x1F00 ? 'FakeVendor' : name === 0x1F01 ? (opts.renderer || 'FakeRenderer') : name === 0x1F02 ? version : null },
     getParameter(pname) { calls.push(['getParameter', pname]); return pname in answers.params ? answers.params[pname] : 0 },
     getUniformLocation(program, name) { calls.push(['getUniformLocation', program, name]); return name in answers.uniformLocations ? answers.uniformLocations[name] : -1 },
     getProgramParameter(p, pname) { calls.push(['getProgramParameter', p, pname]); return pname in answers.programParams ? answers.programParams[pname] : 0 },

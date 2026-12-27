@@ -2,6 +2,7 @@
 #include "core/boot.h"
 #include "core/log.h"
 #include "android/package_info.h"
+#include "android/quest_entry.h"
 #include "js/console.h"
 #include "xr/xr_frame_bridge.h"
 #include "android/permissions.h"
@@ -57,10 +58,12 @@ enum : uint32_t { kOpXrBegin = 40, kOpXrEnd = 41 };
 struct PipeEnd { XrTime displayTime; uint32_t shouldRender; uint32_t viewCount; XrPosef pose[2]; XrFovf fov[2]; };
 constexpr uint32_t kPipeEndWords = (uint32_t)((sizeof(PipeEnd) + 3) / 4);
 
-Host::Host(android_app* app) : app_(app) {}
+Host::Host(android_app* app) : app_(app) { xrWin_.setEnabled(host::quest::active()); }
 Host::~Host() {
   if (inspector_) inspector_->stop();
-  if (jsUp_) { store_.flush(); shutdownWorkers(); http_.shutdown(); store_.flush(); gc_.detach(); loop_.clear(); modules_.reset(); engine_.destroy(); Engine::shutdownPlatform(); }  // the saves first: nothing after may hold them up; the page's pending timers and tasks before the engine (they hold its handles)
+  if (jsUp_) store_.flush();
+  host::quest::savesFlushed(true);
+  if (jsUp_) { shutdownWorkers(); http_.shutdown(); store_.flush(); gc_.detach(); loop_.clear(); modules_.reset(); engine_.destroy(); Engine::shutdownPlatform(); }  // the saves first: nothing after may hold them up; the page's pending timers and tasks before the engine (they hold its handles)
   if (clearUp_) clear_.shutdown();
   glq::stop();  // the context back on this thread for the teardown below
   if (xrInstance_) xr_.destroy();
@@ -70,7 +73,7 @@ Host::~Host() {
 
 bool Host::start() {
   boot::mark(boot::kNative);
-  assets_.init(assetMgr_ ? assetMgr_ : app_->activity->assetManager);
+  assets_.init(assetMgr_ ? assetMgr_ : host::quest::assetManager(app_));
   std::string text; std::string err;
   config_ = assets_.read("host.json", text) ? Json::parse(text, &err) : Json();
   if (!err.empty()) HOST_LOGE("host.json: %s", err.c_str());
@@ -90,6 +93,10 @@ bool Host::startXrInstance() {
   if (xrInstance_) return true;
   xr_.setRenderModels(config_.at("xr").bo("renderModels", false));
   xr_.setSharedSpaces(config_.at("xr").bo("sharedSpaces", false));
+  // host.json xr.layers (debug.webxr.layers 0|1 over it): WebXR Layers' quad, cylinder and equirect layers.
+  { bool layers = config_.at("xr").bo("layers", false);
+    char v[PROP_VALUE_MAX] = {}; if (__system_property_get("debug.webxr.layers", v) > 0 && (v[0] == '0' || v[0] == '1')) layers = v[0] == '1';
+    xr_.setAuxLayers(layers); }
   if (!xr_.createInstance(app_)) return false;
   xr_.setClockOrigin(loop_.now());
   { const Json& x = config_.at("xr"); const Json& p = x.at("perf"); PerfConfig pc;
@@ -155,9 +162,19 @@ bool Host::startJs() {
 #ifdef HOST_V8_INTL
   startIntl(app_->config);
 #endif
-  if (!Engine::initPlatform(std::move(snapshot), GcScheduler::v8Flags(gcCfg_))) return false;
+  // An XR frame's budgets (tick). A/B without repacking: `adb shell setprop debug.webxr.pumpbudget <ms>`,
+  // `debug.webxr.taskbudget <ms>` (0 = none) override host.json.
+  pumpBudgetMs_ = gcCfg_.enabled ? gcCfg_.pumpBudgetMs : 0.0;
+  taskBudgetMs_ = std::max(0.0, config_.at("js").n("taskBudgetMs", 0));
+  { char v[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.webxr.pumpbudget", v) > 0 && atof(v) >= 0) pumpBudgetMs_ = atof(v);
+    if (__system_property_get("debug.webxr.taskbudget", v) > 0 && atof(v) >= 0) taskBudgetMs_ = atof(v); }
+  if (pumpBudgetMs_ > 0 || taskBudgetMs_ > 0) HOST_LOGI("xr frame budgets: V8 tasks %.1f ms, loop tasks and timers %.1f ms (0: none)", pumpBudgetMs_, taskBudgetMs_);
+  const int v8Threads = std::clamp((int)config_.at("js").n("v8Threads", Engine::kDefaultThreads), 1, 8);
+  if (!Engine::initPlatform(std::move(snapshot), GcScheduler::v8Flags(gcCfg_), v8Threads)) return false;
   { v8::ResourceConstraints rc; GcScheduler::constrain(gcCfg_, rc); if (!engine_.create(gcCfg_.enabled ? &rc : nullptr)) return false; }
   jsUp_ = true; boot::mark(boot::kV8);
+  flushIsolate_.store(engine_.isolate(), std::memory_order_release);
   gc_.attach(engine_.isolate(), gcCfg_);
   // The XR instance is created at boot so navigator.xr can answer isSessionSupported honestly, and the session
   // exists before the first requestSession (Meta's runtime wants the session early for FOCUSED state).
@@ -165,19 +182,23 @@ bool Host::startJs() {
   else if (!startXrInstance()) HOST_LOGW("OpenXR unavailable; running flat");
   svc_.loop = &loop_; svc_.assets = &assets_; svc_.http = &http_; svc_.store = &store_; svc_.egl = &egl_; svc_.xr = xrInstance_ ? &xr_ : nullptr;
   svc_.engine = &engine_; svc_.host = this; svc_.config = &config_;
-  svc_.filesDir = app_->activity->internalDataPath ? app_->activity->internalDataPath : "/data/local/tmp";
+  { const char* dir = host::quest::filesDir(app_); svc_.filesDir = dir ? dir : "/data/local/tmp"; }
   svc_.packageName = config_.at("app").s("package", "webxr-host");
   svc_.appResumed = &resumed_; svc_.appPauses = &pauses_;
   if (phone_) { svc_.formFactor = "phone"; svc_.pageInput = true; svc_.flatScaled = true; touch::configure(config_, assets_, /*touchScreen=*/true); }
-  svc_.javaVm = app_->activity->vm; svc_.activity = app_->activity->clazz;
+  // The activity's VM, object, files and assets come through android/quest_entry.h: the activity's own fields, or
+  // with android.nonBlockingLifecycle the copies held for the process (the ANativeActivity may be gone by now).
+  svc_.javaVm = host::quest::javaVm(app_); svc_.activity = host::quest::activityObject(app_);
   // Bytecode from the last launch (host.json debug.codeCache): the page's scripts skip their parse and compile. Keyed
   // on this build (V8, its flags, the APK's versionCode and install time), so an update never takes a stale one.
+  svc_.appBuild = packageBuild(svc_.javaVm, svc_.activity);  // the GL program cache keys on it too (gl/program_cache.h)
   if (config_.at("debug").bo("codeCache", true)) {
-    codeCache_.init(svc_.filesDir + "/code-cache", std::string(v8::V8::GetVersion()) + "|" + GcScheduler::v8Flags(gcCfg_) + "|" + packageBuild(svc_.javaVm, svc_.activity));
+    codeCache_.init(svc_.filesDir + "/code-cache", std::string(v8::V8::GetVersion()) + "|" + GcScheduler::v8Flags(gcCfg_) + "|" + svc_.appBuild);
     svc_.codeCache = &codeCache_;
   }
   svc_.xrBegin = [this](const Json& o, Json& out) { return xrBegin(o, out); };
   svc_.xrEnd = [this] { xrEnd(); };
+  svc_.xrPresent = [this] { if (!xrActive_) { xrActive_ = true; firstXrFrame_ = true; HOST_LOGI("xr frames start with a compositor layer (no projection swapchain yet)"); } };
   svc_.scenePermission = [this]() -> std::string { sceneAsk_.init(&svc_); return sceneAsk_.state(); };
   svc_.requestScenePermission = [this](std::function<void(bool)> done) {
     scenePageAsked_ = true;  // the page asks before its session starts (webxr/index.js askScene): xrBegin does not again
@@ -187,9 +208,9 @@ bool Host::startJs() {
     scenePermissionAsked_ = true;  // xrTick queries the scene once it is granted
     sceneAsk_.request(std::move(done));
   };
-  svc_.requestExit = [this] { if (phone_) exit_ = true; else if (app_) ANativeActivity_finish(app_->activity); };  // a phone's host thread ends, then finishes the activity
+  svc_.requestExit = [this] { if (phone_) exit_ = true; else if (app_) host::quest::finishActivity(app_); };  // a phone's host thread ends, then finishes the activity
   std::vector<std::string> allow; for (auto& a : config_.at("network").at("allow").arr) if (a.type == Json::String) allow.push_back(a.str);
-  http_.init(app_->activity->vm, &loop_, allow);
+  http_.init(host::quest::javaVm(app_), &loop_, allow);
   store_.init(svc_.filesDir + "/localStorage.json");
   std::string origin = config_.at("web").s("origin", "https://app.local");
   modules_.init(&engine_, &svc_, origin);
@@ -252,7 +273,17 @@ bool Host::xrBegin(const Json& opts, Json& out) {
   // would otherwise come straight back, over the session that has started, and take its focus.
   const bool pageAsked = scenePageAsked_; scenePageAsked_ = false;
   if (d.scene && !pageAsked && !hasPermission(svc_.javaVm, svc_.activity, kScenePermission) && !sceneAsk_.refusedThisRun()) { scenePermissionAsked_ = true; sceneAsk_.init(&svc_); sceneAsk_.request([](bool) {}); }
-  if (!glq::sync("createSwapchain", [&] { return xr_.createSwapchain(d); })) return false;
+  // android.nonBlockingLifecycle (core/xr_window_state.h): the session renders through the pbuffer and its swapchains,
+  // so the activity window's EGL surface goes now, while its Surface is live, and Host::onWindowLost() has nothing to
+  // drop during the session. A session that does not start puts it back for the flat page.
+  const auto winAction = xrWin_.onXrBegin(phone_); bool winBack = false;
+  if (!glq::sync("createSwapchain", [&] {
+        if (winAction == XrWindowState::kUnbindWindow) egl_.unbindWindow();
+        else if (winAction == XrWindowState::kMakeCurrentPbuffer) egl_.makeCurrent();
+        if (xr_.createSwapchain(d)) return true;
+        if (winAction == XrWindowState::kUnbindWindow && window_) winBack = bindWindowOrDrop(window_);
+        return false;
+      })) { if (winAction == XrWindowState::kUnbindWindow) xrWin_.setWindowBound(winBack); return false; }
   xrActive_ = true; firstXrFrame_ = true;  // firstXrFrameDone logs this session's first frame
   double rate = opts.n("preferredRate", config_.at("xr").n("preferredRate", 0)); if (rate > 0) xr_.requestRefreshRate((float)rate);
   double fov = opts.n("foveation", config_.at("xr").n("foveation", -1)); if (fov >= 0) glq::sync("setFoveation", [&] { xr_.setFoveation((float)fov); });
@@ -269,10 +300,29 @@ bool Host::xrBegin(const Json& opts, Json& out) {
   return true;
 }
 
-void Host::xrEnd() { xrActive_ = false; xrSeenVisible_ = false; glq::sync("destroySwapchain", [&] { xr_.destroySwapchain(); }); xr_.resetFoveation(); scenePermissionAsked_ = false; HOST_LOGI("xr end (swapchain dropped; session kept)"); }
+void Host::xrEnd() {
+  xrActive_ = false; xrSeenVisible_ = false;
+  // android.nonBlockingLifecycle: back to the flat page, which draws to the activity window if there still is one.
+  const bool rebind = xrWin_.onXrEnd(phone_, window_ != nullptr, mode_ == "native-clear", eglUp_);
+  const bool bound = glq::sync("destroySwapchain", [&] { xr_.destroySwapchain(); return rebind && bindWindowOrDrop(window_); });
+  if (rebind) xrWin_.setWindowBound(bound);
+  xr_.resetFoveation(); scenePermissionAsked_ = false; HOST_LOGI("xr end (swapchain dropped; session kept)");
+}
+
+// GL thread. A window surface that was created but could not be made current is dropped again (the pbuffer current),
+// so XrWindowState's "not bound" never stands for a surface nobody will destroy.
+bool Host::bindWindowOrDrop(ANativeWindow* win) {
+  if (egl_.bindWindow(win)) return true;
+  egl_.unbindWindow();
+  return false;
+}
 
 void Host::onWindow(ANativeWindow* win) {
-  window_ = win; if (mode_ != "native-clear" && eglUp_) { glq::sync("bindWindow", [&] { egl_.bindWindow(win); }); }
+  window_ = win;
+  if (!xrWin_.enabled()) { if (mode_ != "native-clear" && eglUp_) { glq::sync("bindWindow", [&] { egl_.bindWindow(win); }); } }
+  else if (xrWin_.shouldBindOnWindow(phone_, win != nullptr, mode_ == "native-clear", eglUp_, xrActive_)) {
+    xrWin_.setWindowBound(glq::sync("bindWindow", [&] { return bindWindowOrDrop(win); }));
+  }
   // A phone's display may run at 90 or 120 Hz: ask it for the page's rate (the system may switch the display), and
   // pace the swaps to whatever it runs at (flatTick), so frames come evenly instead of alternating 8 and 16 ms.
   if (phone_ && win) {
@@ -282,7 +332,20 @@ void Host::onWindow(ANativeWindow* win) {
     insetW_ = 0;  // re-read the display at once
   }
 }
-void Host::onWindowLost() { window_ = nullptr; if (eglUp_) glq::sync("unbindWindow", [&] { egl_.unbindWindow(); }); }
+void Host::onWindowLost() {
+  window_ = nullptr;
+  if (xrWin_.onWindowLost(eglUp_)) glq::sync("unbindWindow", [&] { egl_.unbindWindow(); });
+}
+// Any thread (Android's UI thread and the stop timer: android/quest_entry.h): has the page's saves written at the JS
+// thread's next safe point, in the middle of a long pass too (a V8 interrupt; nothing of the store is mid-change
+// there). False while there is no page yet. The caller keeps it from running against the teardown
+// (quest::hostTeardown).
+bool Host::requestSaveFlush() {
+  v8::Isolate* iso = flushIsolate_.load(std::memory_order_acquire);
+  if (!iso) return false;
+  iso->RequestInterrupt([](v8::Isolate*, void* self) { ((Host*)self)->store_.flush(); host::quest::savesFlushed(false); }, this);
+  return true;
+}
 void Host::requestVsync() {
   if (vsyncPosted_) return;
   if (AChoreographer* c = AChoreographer_getInstance()) { AChoreographer_postFrameCallback64(c, onVsync, this); vsyncPosted_ = true; }
@@ -678,9 +741,14 @@ bool Host::tick() {
   if (!phone_ && jsUp_) updateVisibility();
   if (xrRendering) xrTick();
   else flatTick();
-  if (jsUp_) { engine_.pump(); audioTick(svc_); platformTick(svc_); store_.tick(loop_.now()); }
-  double next = loop_.runOnce();
-  if (jsUp_) engine_.pump();
+  // Presenting XR, with a budget set (host.json gc.pumpBudgetMs, js.taskBudgetMs; none by default): V8's own
+  // foreground tasks and the loop's tasks and timers each stop when theirs is spent, and the rest waits for the
+  // next frame. Flat frames, a hidden page and the time between sessions run everything, as ever.
+  const double pumpBudgetMs = xrRendering ? pumpBudgetMs_ : 0.0;
+  double pumpUsedMs = 0.0;
+  if (jsUp_) { pumpUsedMs = engine_.pump(pumpBudgetMs); audioTick(svc_); platformTick(svc_); store_.tick(loop_.now()); }
+  double next = loop_.runOnce(nullptr, xrRendering ? taskBudgetMs_ : 0.0);
+  if (jsUp_) engine_.pump(remainingPumpBudget(pumpBudgetMs, pumpUsedMs));
   // The rest of this frame's slack (until the predicted next xrWaitFrame wake, minus a margin) goes to V8's idle GC.
   if (jsUp_) {
     if (xrRendering) gc_.idleUntil(xr_.lastWakeMs() + xr_.framePeriodMs());

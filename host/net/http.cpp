@@ -1,4 +1,5 @@
 #include "net/http.h"
+#include "net/http_body.h"
 #include "core/log.h"
 namespace host {
 
@@ -30,6 +31,26 @@ std::string utf8(JNIEnv* env, jstring s) {
   env->DeleteLocalRef(s); return out;
 }
 bool failed(JNIEnv* env) { if (!env->ExceptionCheck()) return false; env->ExceptionClear(); return true; }
+// A failed step of a request: the pending Java exception (if one) goes to the host log with what was being done, and
+// is cleared. The page gets a fixed string instead (`what`, in HttpResponse::error): Throwable.toString() names local
+// and peer addresses and ports ("failed to connect to /10.0.0.2 (port 443) from /192.168.1.7 (port 51324)"), and
+// Conscrypt's messages carry native pointers ("ssl=0x7b4c1e8a08: I/O error during system call").
+bool failedAt(JNIEnv* env, const char* what, const std::string& url) {
+  if (!env->ExceptionCheck()) return false;
+  jthrowable ex = env->ExceptionOccurred();
+  env->ExceptionClear();
+  std::string msg;
+  jclass cls = ex ? env->GetObjectClass(ex) : nullptr;
+  if (cls) {
+    jmethodID toStr = env->GetMethodID(cls, "toString", "()Ljava/lang/String;");
+    jstring s = toStr ? (jstring)env->CallObjectMethod(ex, toStr) : nullptr;
+    if (env->ExceptionCheck()) env->ExceptionClear(); else msg = utf8(env, s);
+    env->DeleteLocalRef(cls);
+  }
+  if (ex) env->DeleteLocalRef(ex);
+  HOST_LOGW("http: %s %s: %s", what, url.c_str(), msg.empty() ? "(no exception text)" : msg.c_str());
+  return true;
+}
 
 // One request on one URL, redirects not followed: the response, and in `next` the absolute Location of a 3xx
 // (resolved against `url` by java.net.URL), which the caller follows or not.
@@ -43,7 +64,7 @@ HttpResponse once(JNIEnv* env, const std::atomic<bool>& stop, const std::string&
   u = env->NewObject(URL, urlCtor, jurl);
   if (failed(env) || !u) { out.error = "bad url"; goto done; }
   conn = env->CallObjectMethod(u, env->GetMethodID(URL, "openConnection", "()Ljava/net/URLConnection;"));
-  if (failed(env) || !conn) { out.error = "openConnection failed"; goto done; }
+  if (failedAt(env, "openConnection failed", url) || !conn) { out.error = "openConnection failed"; goto done; }
   if (!env->IsInstanceOf(conn, HUC)) { out.error = "not an http(s) URL: " + url; goto done; }  // file:, jar: ... (network.allow "*")
   {
     jstring m = env->NewStringUTF(method.c_str());
@@ -67,14 +88,15 @@ HttpResponse once(JNIEnv* env, const std::atomic<bool>& stop, const std::string&
   if (body) {
     env->CallVoidMethod(conn, env->GetMethodID(HUC, "setDoOutput", "(Z)V"), JNI_TRUE);
     jobject os = env->CallObjectMethod(conn, env->GetMethodID(HUC, "getOutputStream", "()Ljava/io/OutputStream;"));
-    if (failed(env) || !os) { out.error = "connection failed"; goto done; }
+    if (failedAt(env, "connection failed", url) || !os) { out.error = "connection failed"; goto done; }
     jclass OS = env->FindClass("java/io/OutputStream"); jbyteArray arr = env->NewByteArray((jsize)body->size()); env->SetByteArrayRegion(arr, 0, (jsize)body->size(), (const jbyte*)body->data());
     env->CallVoidMethod(os, env->GetMethodID(OS, "write", "([B)V"), arr);
-    if (!failed(env)) env->CallVoidMethod(os, env->GetMethodID(OS, "close", "()V"));
-    if (failed(env)) { out.error = "write failed"; goto done; }
+    bool wrote = !failedAt(env, "write failed", url);
+    if (wrote) { env->CallVoidMethod(os, env->GetMethodID(OS, "close", "()V")); wrote = !failedAt(env, "write failed", url); }
+    if (!wrote) { out.error = "write failed"; goto done; }
   }
   out.status = env->CallIntMethod(conn, env->GetMethodID(HUC, "getResponseCode", "()I"));
-  if (failed(env) || out.status < 0) { out.status = 0; out.error = "connection failed"; goto done; }
+  if (failedAt(env, "connection failed", url) || out.status < 0) { out.status = 0; out.error = "connection failed"; goto done; }
   out.statusText = utf8(env, (jstring)env->CallObjectMethod(conn, env->GetMethodID(HUC, "getResponseMessage", "()Ljava/lang/String;"))); failed(env);
   {
     jmethodID hk = env->GetMethodID(HUC, "getHeaderFieldKey", "(I)Ljava/lang/String;"), hv = env->GetMethodID(HUC, "getHeaderField", "(I)Ljava/lang/String;");
@@ -96,17 +118,34 @@ HttpResponse once(JNIEnv* env, const std::atomic<bool>& stop, const std::string&
       if (!next.empty()) goto done;  // followed by the caller: the redirect's own body is not read
     }
   }
+  // No body follows a 204 or a 304, and none is read: for a 304 that carries the Content-Length of the entity it stands
+  // for (which it may), HttpURLConnection would wait for those bytes until the read timeout and the fetch would fail.
+  if (out.status == 204 || out.status == 304) goto done;
   {
     jobject is = env->CallObjectMethod(conn, env->GetMethodID(HUC, out.status >= 400 ? "getErrorStream" : "getInputStream", "()Ljava/io/InputStream;"));
-    if (failed(env)) is = nullptr;
+    if (failedAt(env, "stream open failed", url)) {
+      out.error = "stream open failed";
+      out.body.clear();
+      out.status = 0;
+      goto done;
+    }
     if (is) {
       jclass IS = env->FindClass("java/io/InputStream"); jmethodID rd = env->GetMethodID(IS, "read", "([B)I"); jbyteArray buf = env->NewByteArray(65536);
-      for (;;) {
-        if (stop.load()) { out.error = "cancelled"; break; }
-        jint n = env->CallIntMethod(is, rd, buf); if (failed(env)) { out.error = "read failed"; break; } if (n <= 0) break;
-        size_t at = out.body.size(); out.body.resize(at + n); env->GetByteArrayRegion(buf, 0, n, (jbyte*)out.body.data() + at);
-      }
+      http_body::readAll(method, out, [&](std::string& dst, std::string& err) -> int {
+        if (stop.load()) { err = "cancelled"; return -2; }
+        jint n = env->CallIntMethod(is, rd, buf);
+        if (failedAt(env, "read failed", url)) { err = "read failed"; return -2; }
+        if (n < 0) return -1;
+        if (n == 0) return 0;
+        size_t at = dst.size();
+        dst.resize(at + (size_t)n);
+        env->GetByteArrayRegion(buf, 0, n, (jbyte*)dst.data() + at);
+        if (failedAt(env, "read failed", url)) { err = "read failed"; return -2; }
+        return (int)n;
+      });
       env->CallVoidMethod(is, env->GetMethodID(IS, "close", "()V")); failed(env);
+    } else if (out.status < 400) {
+      http_body::readAll(method, out, [](std::string&, std::string&) { return -1; });
     }
   }
 done:

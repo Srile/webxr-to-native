@@ -56,6 +56,10 @@ development and experiments; the Quest is the main target, and the Steam Frame r
   - **A space shared by the headsets in a room:** Quest Browser's experimental `shared` feature and reference
     space, with its `UUId` (opt-in, `xr.sharedSpaces`; see [Shared spaces](#shared-spaces)).
   - **Layers:** projection layers (`XRWebGLBinding`, texture arrays for multiview), and `XRWebGLLayer` with 4x MSAA.
+    With `xr.layers`, WebXR Layers' quad, cylinder and equirect layers as the runtime's own compositor layers
+    (`createQuadLayer`, `createCylinderLayer`, `createEquirectLayer`, `getSubImage`): sampled once at the display's
+    resolution and re-projected at the display's rate whatever the page's frame rate, under or over the projection
+    layer in the order of `renderState.layers` (`apps/hello-layers` shows each).
   - **Input:** Touch controllers with gamepads and haptics, hand tracking with 25 joints, the hand's menu gesture;
     the input profile names the page sees are configurable (`xr.controllerProfiles`).
   - **Controller models:** with `xr.renderModels`, the runtime's own (`XR_EXT_render_model`) as
@@ -111,8 +115,9 @@ development and experiments; the Quest is the main target, and the Steam Frame r
   - `index.html`'s classic inline scripts, run before the entry as in a browser (opt-in: `web.inlineScripts`).
   - `navigator.userAgent` reads like Quest Browser's (Chrome for Android's in a phone build).
   - `navigator.horizon` exposes the Meta Platform SDK (entitlement, user, age category, leaderboards,
-    achievements, in-app purchases) in a Quest build whose `host.json` sets `app.metaAppId`. The SDK's loader
-    comes from Maven Central (`tools/setup.sh`) and goes into that APK only; no Java, no SDK download from Meta.
+    achievements, in-app purchases; opt-in, `platform.rateAndReview`: the store's rating prompt) in a Quest build
+    whose `host.json` sets `app.metaAppId`. The SDK's loader comes from Maven Central (`tools/setup.sh`) and goes
+    into that APK only; no Java, no SDK download from Meta.
   - In-app purchases the way a Horizon Store PWA makes them in Quest Browser: the Digital Goods API
     (`getDigitalGoodsService('https://quest.meta.com/billing')`: `getDetails`, `listPurchases`, `consume`) and a
     `PaymentRequest` for the checkout, so a shop written for the PWA runs as it is. The same calls by SKU are
@@ -247,6 +252,46 @@ The store answers only for an app and a viewer it knows: the add-ons defined in 
 "In-app purchases and/or downloadable content" granted in the app's Data Use Checkup, and a viewer entitled to
 the app. Where the SDK cannot initialise, every call rejects.
 
+### Rate and Review
+
+With `app.metaAppId` and `platform.rateAndReview: true`, a page can ask the Horizon Store for its rating dialog,
+shown over the game ([Meta's Rate and Review](https://developers.meta.com/vr/documentation/unity/ps-rate-and-review/)):
+
+```js
+const { ok, code, message } = await navigator.horizon.rateAndReview?.() ?? {}
+```
+
+Without the key there is no `navigator.horizon.rateAndReview`. It never rejects. `ok` says the store took the
+request, which is all the store tells an app: not whether the dialog showed, and never the rating. Whether it shows
+is the store's decision. Meta's rules at the time of writing: not within 90 days of the last prompt for the app, ten
+minutes played and a visit in the last 30 days, a copy the person owns (no trial), and an app that is in the
+Production release channel only, on a headset outside the Public Test Channel. So a build from an Alpha or Beta
+channel never shows it; a test user of the app's developer organisation skips those rules. `code` is the status as
+Meta's SDKs give it to an app: `0`, `1` an error inside the platform, `2` not initialised, `3` not entitled (the
+platform then refuses the connection itself; a sideloaded build under a package name of its own gets this even
+with the app id of a game the account owns), `4` asked too often, `5` forbidden, `6` no network, `1001` to `1005`
+the store's own (`1002` "not this time"); and `-1` where there was nothing to ask (a Horizon OS without the client
+below, no answer). `message` is the platform's. Treat every answer but `ok` alike, and go on with the game.
+
+Meta asks that the prompt comes at a natural pause (a level cleared, not at launch or in the middle of play),
+that an app does not first ask whether the person likes it and prompt only those who do, and that a rating is
+never rewarded.
+
+Meta ships this request in its Unity and Android (Kotlin) SDKs only, not in the native C SDK the rest of
+`navigator.horizon` runs on. Neither of those SDKs implements it: both pass a module name, a request name and JSON
+to a class of Horizon OS (`horizonos-supplement-hzplatformclientcore`), whose APK the OS makes a shared library of
+an app that declares it. The runtime does the same over JNI, still without Java in the APK
+(`host/platform/horizon_core.cpp`), and a build with the key declares the supplement in its manifest
+(`android/app/src/metaplatform/AndroidManifest.xml`); a build without it is unchanged. The page gets this one
+request and nothing else of that class: the module, the request and the app id are the host's, and the native
+takes no argument. Meta's SDK for it asks for Horizon OS v201 or later.
+
+`apps/hello-horizon` makes the call and logs `READY` when the platform answered it. Its app id is a placeholder,
+so the answer is the platform's refusal (code `3`), which shows the way to the platform works (Quest 3, Horizon OS
+v210) but not the request. The store's answer to the request and the dialog have not been seen from this host yet:
+they need the store's build of an app the headset's account owns, so try it in yours before counting on it (the
+log says `Horizon platform client core: connected`, then `rateAndReview: request … answered with status …`).
+
 ### Anchors
 
 Nothing to configure: `anchors` is granted when asked for. A persistent handle is the anchor's UUID. The saved
@@ -366,6 +411,7 @@ leaves one off carries none of its native code or permissions, and its page does
 | `app.orientation` | `landscape` | phones: `landscape`, `portrait` or `any` |
 | `app.metaAppId` | | the app's id in Meta's Developer Dashboard, as a string of digits (`"1234…"`: a JSON number that long loses digits): `navigator.horizon` (the Platform SDK's loader goes into the APK) |
 | `app.cloudBackup` | `false` | Android Auto Backup of the app's files (`localStorage`, IndexedDB, saves), which Meta Cloud Backup syncs |
+| `platform.rateAndReview` | `false` | with `app.metaAppId`: `navigator.horizon.rateAndReview()`, the store's rating prompt; the manifest then declares Horizon OS's platform client core ([Rate and Review](#rate-and-review)) |
 | `web.dist` | | the built web app |
 | `web.entry` | from `index.html` | the module the page starts from, for an `index.html` that loads it from a classic `<script src>` (the host does not run those) |
 | `web.origin` | `https://app.local` | the page's `location.origin`; relative URLs resolve against it |
@@ -379,7 +425,7 @@ leaves one off carries none of its native code or permissions, and its page does
 | `web.svg` | `false` | SVG images (nanosvg) |
 | `web.serviceWorker` | `false` | `navigator.serviceWorker`; `debug.serviceWorker` logs every load it answers |
 | `web.crossOriginIsolated` | `false` | `crossOriginIsolated` on the page and in workers, as a site's COOP/COEP headers would set it. Engines that pick a threaded build from it (Emscripten pthreads, Wonderland's threads runtime) do so only when it is on; `SharedArrayBuffer`, shared `WebAssembly.Memory` and `WebAssembly.Module` cross to and from workers either way |
-| `network.allow` | `[]` | origins `fetch`, XHR and WebSocket may reach; everything else is refused |
+| `network.allow` | `[]` | origins `fetch`, XHR and WebSocket may reach; everything else is refused. Android and iOS refuse plain HTTP by themselves: an `http://` origin named here (a development server) is let through for its host, no other |
 | `network.webrtc` | `false` | build WebSocket and WebRTC data channels (libdatachannel) into this game; with `media.microphone`, audio tracks too (libsrtp, Opus) |
 | `storage.indexedDB`, `storage.cache` | `false` | IndexedDB, the Cache API (SQLite, under the app's files) |
 | `storage.quotaMB` | `1024` | the origin's databases together; past it a write fails with `QuotaExceededError` |
@@ -387,6 +433,8 @@ leaves one off carries none of its native code or permissions, and its page does
 | `media.camera` | `false` | `getUserMedia` for video: the passthrough cameras of a Quest 3 or 3S; adds the `HEADSET_CAMERA` permission, asked for on first use |
 | `js.intl` | `false` | Android: link the V8 with ICU (+4.5 MB APK) for `Intl`; the other hosts always have it |
 | `js.workerHeapMB` | `512` | each worker's JS heap limit: a worker that reaches it is terminated with an `error` event on its `Worker`, instead of taking the app down |
+| `js.taskBudgetMs` | `0` | XR frames: the most time per frame for what the page has queued (fetch and decode completions, worker messages, timers); the rest waits for the next frame, in order. `0` runs everything due, every frame. Due timers keep half of it whatever the tasks cost, the first task and the first due timer of a frame always run, and nothing is held back for more than 250 ms (`apps/hello-pacing` loads the queue inside a session). `adb shell setprop debug.webxr.taskbudget <ms>` overrides it |
+| `js.v8Threads` | `2` | V8's thread pool (concurrent marking and sweeping, background compiles), shared by the page and its workers; 1 to 8 |
 | `xr.autoEnter` | `false` | grant the page's `offerSession` at launch (enter XR without a click) |
 | `xr.preferredRate` | the runtime's | display refresh rate to ask for (72, 80, 90, 120) |
 | `xr.foveation` | the page's | fixed foveation 0..1, overriding what the page sets |
@@ -396,6 +444,7 @@ leaves one off carries none of its native code or permissions, and its page does
 | `xr.controllerProfiles` | Touch's | the WebXR input profiles the page sees for the controllers, most specific first |
 | `xr.sharedSpaces` | `false` | the `shared` feature and reference space: asks the runtime for colocation discovery and anchor sharing, and adds their two permissions to the manifest ([Shared spaces](#shared-spaces)) |
 | `xr.renderModels` | `false` | the runtime's own controller models (`XR_EXT_render_model`) as `XRFrame.getRenderModel(inputSource)` |
+| `xr.layers` | `false` | WebXR Layers' quad, cylinder and equirect layers as OpenXR compositor layers (cylinder and equirect where the runtime lists `XR_KHR_composition_layer_cylinder` / `_equirect2`). Off: `createQuadLayer` and `createCylinderLayer` throw `NotSupportedError` (three.js then draws its layers into the eye buffer) and there is no `createEquirectLayer`. `adb shell setprop debug.webxr.layers 1` (or `0`) overrides it |
 | `xr.srgbSwapchain` | `false` | an sRGB swapchain with alpha, drawn through RGBA8 texture views (runtimes with no RGBA8 swapchain and GL without `EXT_sRGB_write_control`) |
 | `xr.clearFrame` | `true` | clear the page's layer before each frame, as a browser does (one queued GL op per framebuffer): an `XRWebGLLayer`, and every framebuffer a projection layer's `colorTexture` is attached to (its depth too). three.js with depth sensing and Wonderland count on it. `false` opts out |
 | `xr.perf` | | CPU/GPU performance levels (`XR_EXT_performance_settings`): `{ enabled, start, adaptive, … }` |
@@ -405,13 +454,19 @@ leaves one off carries none of its native code or permissions, and its page does
 | `gl.antialias` | `false` | flat frames: honour the page's `antialias` with a 4x multisampled drawing buffer |
 | `gl.multiDrawIndirect` | `true` | `WEBGL_multi_draw` as one indirect draw per call where the driver can |
 | `gl.withholdExtensions` | `[]` | WebGL extension names to hide from the page |
+| `gl.programCache` | `false` | keep the driver's binary of every program the page links (`<app cache dir>/gl-program-cache`) and load it on later launches instead of compiling and linking the shaders again. For a page with many programs: a Quest 3's driver keeps a small page's programs between launches by itself (about 50 material-sized ones; this switch gains nothing there), and beyond that none (200 programs: 12.4 s of compiling at every launch, 0.17 s with this on). Keyed on the compiled shader texts, the attribute bindings, the driver and the app build; emptied by an app or driver update, and after a launch that died while a binary was loading (twice in a row: off until the next update). `adb shell setprop debug.webxr.programcache 0` (or `1`) overrides it; `__native.shaderCacheStats()` counts what it did |
+| `gl.programCacheMB` | `32` | that folder's size limit (and at most 1024 programs). The least recently used go first, but none the running launch has used: an app that links more than fits keeps the same programs from launch to launch |
 | `gc.*` | | when V8 collects garbage: `enabled`, `semiSpaceMB` (16), `minorAfterSubmit` (0.25), `idle`, `idleMarginMs`, `flags` |
+| `gc.memoryReducer` | `true` | `false`: V8 runs without its memory reducer (`--no-memory-reducer`), the idle-time mark-compact that gives memory back once the page allocates little, and lowers the heap's limit with it |
+| `gc.pumpBudgetMs` | `0` | XR frames: the most time per frame for V8's own foreground tasks (incremental-marking steps mostly), the rest waiting for the next frame; `0` runs all that are queued. One always runs. `adb shell setprop debug.webxr.pumpbudget <ms>` overrides it |
+| `gc.initialOldMB` | V8's | the old generation's first limit. V8 lowers it again after the first scavenges; `"flags": "--initial-old-space-size=<MB>"` pins it, for the workers too |
 | `audio.elements` | `false` | `<audio>` / `new Audio()` play through the Web Audio graph (fetched and decoded whole) |
 | `video.elements` | `false` | `<video>` plays WebM files with VP9 or VP8 (libvpx is built for Android on first need by `tools/setup-video.sh`; macOS and Linux link the system's: `brew install libvpx pkg-config`, `libvpx-dev`) |
 | `video.hardware` | `true` | Android: decode with the platform's hardware decoder (MediaCodec) where it has one for the codec; `false`: libvpx always |
 | `audio.maxNodes` | `512` | the audio graph's node limit |
 | `android.formFactor` | `quest` | `phone` builds a phone APK: no OpenXR, a phone manifest, touch input |
 | `android.frameRate` | `60` | phones: the page's frame rate on a 90/120 Hz display |
+| `android.nonBlockingLifecycle` | `false` | Quest: the activity enters through `host/android/quest_entry.cpp`, whose callbacks do not hold Android's UI thread through a long pass of the page (the stock `native_app_glue` does: on a Quest 3, a key event or an in-page quit during a 9 s pass was an ANR). The UI thread waits at most 1 s for a window the host thread still holds and 1 s for the host's teardown at a quit; the page's saves are written at the host's next safe point when the app is paused (the system's Quit ends a process 1 s after its pause, with the stock glue before a host in a pass has saved); a host that has not ended 5 s after its activity is ended, saves first; no window surface is bound during an XR session. Not yet run through sleep and wake on a headset |
 | `touchControls` | | phones: sticks and buttons drawn over the frame and handed to the page as a standard gamepad (`host/gl/touch_controls.h` has the layout); `showWhen` shows them only while one of the page's elements is visible, `zones` route touches to the page's own touch elements |
 | `steam.appId`, `steam.lib` | | Steamworks (`__native.steam`, host/steam/steam_bind.cpp): the app id and the Steamworks SDK's Android `libsteam_api.so`, packed into the APK and opened at runtime against the device's Steam client (the Steam Frame's Android container provides `libsteamclient.so`) |
 | `debug.inspector`, `debug.port` | `true`, `9229` | the V8 inspector and the debug bridge (off in release builds) |
@@ -510,13 +565,15 @@ ANGLE slice, plus 10 to 17 GB of checkouts. Each archive carries the licences of
 npm run test:runtime                                   # the JS runtime against fake natives (node --test)
 cmake -S host -B build-tests -G Ninja -DHOST_TESTS=ON && ninja -C build-tests
 # no Ninja on PATH? the SDK's: -DCMAKE_MAKE_PROGRAM="$(ls tools/sdk/android/cmake/*/bin/ninja)"
-for t in json_test loop_test audio_test image_test raster_test gl_queue_test render_models_test anchors_test xr_swapchain_guard_test camera_test storage_test video_test; do build-tests/$t; done
+for t in json_test loop_test gc_policy_test audio_test image_test raster_test gl_queue_test render_models_test anchors_test layers_test xr_swapchain_guard_test camera_test storage_test video_test xr_window_state_test activity_entry_test program_cache_test http_body_test; do build-tests/$t; done
 node tools/test.mjs                                    # on a headset: every app in apps/ against its expected.png
 ```
 
 The native unit tests need the sources `tools/setup-linux.sh --sources` (or `tools/setup.sh`) fetches;
 `storage_test` is built once `tools/setup-storage.sh` has fetched SQLite. `video_test` decodes its clips only where
-pkg-config finds a libvpx; without one it tests the demuxer and the colour conversion alone.
+pkg-config finds a libvpx; without one it tests the demuxer and the colour conversion alone. `activity_entry_test`
+(the Quest activity entry of `android.nonBlockingLifecycle` over the NDK's own `native_app_glue`, libandroid
+stubbed) is built where the NDK is (`tools/setup.sh`), on macOS and Linux.
 `apps/bench` holds IWSDK stress scenes that run unchanged in Quest Browser and on the host, for comparing frame
 costs (`tools/bench.mjs`).
 
@@ -530,8 +587,9 @@ host/        the native host (C++20, CMake): app/ core/ gl/ js/ xr/ audio/ img/ 
 runtime/     the browser surface in JavaScript (runtime/src) and its tests (runtime/test)
 android/     the Gradle shell that packs the native library, the runtime and the game into an APK
 apps/        test apps (hello-xr, hello-js, hello-rtc, hello-voice, hello-intl, hello-mic, hello-camera, hello-video,
-             hello-anchors, hello-persistent-anchors, hello-shared, hello-storage, hello-sw,
-             gl-bench) and the IWSDK benchmark scenes
+             hello-anchors, hello-persistent-anchors, hello-shared, hello-storage, hello-sw, hello-detach,
+             hello-horizon, hello-pacing, hello-fetch, hello-layers, hello-program-cache, gl-bench) and the IWSDK
+             benchmark scenes
 tools/       setup scripts, the builders (pack, mac, win, linux, ios), device, bridge, profile, test, bench
 licenses/    the licence texts of the third-party software the apps contain
 third_party/ downloaded by the setup scripts (gitignored)

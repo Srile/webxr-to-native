@@ -21,8 +21,10 @@
 //    views so zero-quaternion poses are never submitted.
 //
 // A frame without an image (colorTexture == 0) is still handed to the page, as it always was: the page keeps
-// running, the runtime takes the last image off the page's framebuffers for that frame (runtime/src/webxr), and
-// endFrame submits no layer.
+// running, the runtime takes the last image off the page's framebuffers for that frame (runtime/src/webxr; with
+// gl.pipeline the GL thread does, app/host.cpp opXrBegin), and endFrame submits no projection layer. The page's
+// compositor layers (xr.layers) are listed all the same: each has its own swapchain, with its own bounded wait
+// (OpenXrDevice::commitAux), and its last picture is in it.
 //
 // This header takes no OpenXR types so its test builds without a runtime; xr/openxr_device.cpp and the test
 // assert the two result codes it spells out against <openxr/openxr.h>.
