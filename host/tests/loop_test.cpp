@@ -178,9 +178,9 @@ int main() {
     assert(tasks == 31 && !loop.hasPendingTasks());
   }
   {  // another thread posts while budgeted passes hold tasks back: every task runs once, in the order posted
-    host::Loop loop; std::vector<int> order; const int kN = 20000; std::atomic<bool> go{false};
-    std::thread producer([&] { while (!go) std::this_thread::yield(); for (int i = 0; i < kN; ++i) { loop.post([&order, i] { order.push_back(i); }); if (i % 500 == 0) std::this_thread::sleep_for(std::chrono::microseconds(200)); } });
-    go = true;
+    host::Loop loop; std::vector<int> order; const int kN = 20000; std::atomic<int> posted{0};
+    std::thread producer([&] { for (int i = 0; i < kN; ++i) { loop.post([&loop, &order, i] { order.push_back(i); spin(loop, 0.01); }); ++posted; if (i % 500 == 499) std::this_thread::sleep_for(std::chrono::microseconds(200)); } });
+    while (posted < 500) std::this_thread::yield();  // the first pass finds more than its budget carries
     int deferred = 0;
     while ((int)order.size() < kN) { if (loop.runOnce(nullptr, 0.02) == 0.0) ++deferred; }
     producer.join();
