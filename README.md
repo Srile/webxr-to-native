@@ -533,7 +533,7 @@ runtime/     the browser surface in JavaScript (runtime/src) and its tests (runt
 android/     the Gradle shell that packs the native library, the runtime and the game into an APK
 apps/        test apps (hello-xr, hello-js, hello-rtc, hello-voice, hello-intl, hello-mic, hello-camera, hello-video,
              hello-anchors, hello-persistent-anchors, hello-shared, hello-storage, hello-sw,
-             gl-bench) and the IWSDK benchmark scenes
+             hello-program-cache, gl-bench) and the IWSDK benchmark scenes
 tools/       setup scripts, the builders (pack, mac, win, linux, ios), device, bridge, profile, test, bench
 licenses/    the licence texts of the third-party software the apps contain
 third_party/ downloaded by the setup scripts (gitignored)

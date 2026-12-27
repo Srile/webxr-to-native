@@ -1,0 +1,8 @@
+{
+  "app": { "name": "hello-program-cache", "package": "gg.dmnshd.webxrhost.helloprogramcache" },
+  "mode": "js",
+  "web": { "origin": "https://app.local", "query": "" },
+  "xr": { "autoEnter": true, "preferredRate": 72, "foveation": 1 },
+  "gl": { "programCache": true },
+  "debug": { "inspector": true, "port": 9259 }
+}
