@@ -70,8 +70,9 @@ void GcScheduler::afterSubmit() {
   if (!iso_ || !canForce_ || newSpaceIndex_ < 0) return;
   v8::HeapSpaceStatistics s;
   if (!iso_->GetHeapSpaceStatistics(&s, newSpaceIndex_)) return;
-  const double cap = std::max((double)(s.space_used_size() + s.space_available_size()),
-                              (double)((size_t)cfg_.semiSpaceMB * 1024 * 1024));
+  // The capacity new space has now, not the configured one: V8 shrinks it (after a memory-reducing GC such as
+  // LowMemoryNotification, or when little is allocated), and a threshold above what it holds is never reached.
+  const double cap = (double)(s.space_used_size() + s.space_available_size());
   if (cap <= 0 || s.space_used_size() == 0 || s.space_used_size() < cfg_.minorFraction * cap) return;
   forced_++;
   iso_->RequestGarbageCollectionForTesting(v8::Isolate::kMinorGarbageCollection);
