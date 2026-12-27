@@ -13,6 +13,7 @@
 // (runtime/src/webgl/) owns object identity, the enum constants, extension
 // objects, pixelStorei emulation and the gl_DrawID rewrite.
 #include "gl/webgl_bind.h"
+#include "gl/program_cache.h"
 #ifdef __APPLE__
 #include <TargetConditionals.h>
 #endif
@@ -589,14 +590,13 @@ void f_shaderSource(const Args& a) {
   if (a.Length() < 2) { wgl::typeError(iso, "WebGL: shaderSource needs a string"); return; }
   v8::String::Utf8Value s(iso, a[1]);
   const char* src = *s ? *s : ""; GLint len = s.length();
-  glShaderSource(shader, 1, &src, &len);
+  GLQ_SYNC(pgc::shaderSource(shader, src, len));
 }
 void f_getShaderInfoLog(const Args& a) {
   ARG_U32(0, shader);
-  GLint len = 0; glGetShaderiv(shader, GL_INFO_LOG_LENGTH, &len);
-  std::string buf((size_t)(len > 0 ? len : 0) + 1, '\0'); GLsizei got = 0;
-  glGetShaderInfoLog(shader, (GLsizei)buf.size(), &got, buf.data());
-  a.GetReturnValue().Set(jsStr(a.GetIsolate(), buf.c_str(), got > 0 ? got : 0));
+  std::string buf;
+  glq::sync("getShaderInfoLog", [&] { buf = pgc::getShaderInfoLog(shader); });
+  a.GetReturnValue().Set(jsStr(a.GetIsolate(), buf.data(), (int)buf.size()));
 }
 void f_getProgramInfoLog(const Args& a) {
   ARG_U32(0, program);
@@ -760,7 +760,7 @@ void f_transformFeedbackVaryings(const Args& a) {
   ARG_U32(0, program); ARG_U32(2, mode);
   std::vector<std::string> names; if (!readStrings(a, 1, names)) return;
   std::vector<const char*> ptrs; for (auto& s : names) ptrs.push_back(s.c_str());
-  glTransformFeedbackVaryings(program, (GLsizei)names.size(), names.empty() ? nullptr : ptrs.data(), mode);
+  GLQ_SYNC(pgc::transformFeedbackVaryings(program, (GLsizei)names.size(), names.empty() ? nullptr : ptrs.data(), mode));
 }
 
 // ---- program reflection in one record (runtime/src/webgl/reflection.js decodes it) -------------------------------
@@ -785,16 +785,12 @@ std::string programLog(GLuint p) {
   GLint len = 0; glGetProgramiv(p, GL_INFO_LOG_LENGTH, &len); if (len <= 1) return std::string();
   std::string s((size_t)len, '\0'); GLsizei got = 0; glGetProgramInfoLog(p, len, &got, s.data()); s.resize(got > 0 ? (size_t)got : 0); return s;
 }
-std::string shaderLog(GLuint s) {
-  GLint len = 0; glGetShaderiv(s, GL_INFO_LOG_LENGTH, &len); if (len <= 1) return std::string();
-  std::string out((size_t)len, '\0'); GLsizei got = 0; glGetShaderInfoLog(s, len, &got, out.data()); out.resize(got > 0 ? (size_t)got : 0); return out;
-}
 // On the context's thread (a GL-thread handler, or inside one glq::sync): the GL calls below run directly there.
 void collectProgram(GLuint p, ReflRecord& r) {
   r.linked = 0; glGetProgramiv(p, GL_LINK_STATUS, &r.linked);
   r.log = programLog(p);
   GLuint sh[8]; GLsizei ns = 0; glGetAttachedShaders(p, 8, &ns, sh);
-  for (GLsizei i = 0; i < ns; ++i) { ReflShader s; s.name = sh[i]; glGetShaderiv(sh[i], GL_COMPILE_STATUS, &s.ok); s.log = shaderLog(sh[i]); r.shaders.push_back(std::move(s)); }
+  for (GLsizei i = 0; i < ns; ++i) { ReflShader s; s.name = sh[i]; pgc::getShaderiv(sh[i], GL_COMPILE_STATUS, &s.ok); s.log = pgc::getShaderInfoLog(sh[i]); r.shaders.push_back(std::move(s)); }
   if (!r.linked) return;
   std::string buf;
   auto name = [&](GLint maxLen) { buf.assign((size_t)(maxLen > 0 ? maxLen : 0) + 1, '\0'); };
@@ -912,7 +908,7 @@ void f_reflectDrop(const Args& a) {
 void f_shaderInfo(const Args& a) {
   ARG_U32(0, shader);
   GLint ok = 0; std::string log;
-  glq::sync("shaderInfo", [&] { glGetShaderiv(shader, GL_COMPILE_STATUS, &ok); log = shaderLog(shader); });
+  glq::sync("shaderInfo", [&] { pgc::getShaderiv(shader, GL_COMPILE_STATUS, &ok); log = pgc::getShaderInfoLog(shader); });
   v8::Isolate* iso = a.GetIsolate();
   v8::Local<v8::Value> v[2] = {v8::Number::New(iso, ok ? 1 : 0), jsStr(iso, log.data(), (int)log.size())};
   a.GetReturnValue().Set(v8::Array::New(iso, v, 2));
@@ -1350,6 +1346,7 @@ void installWebGL(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, Host
     {"programInfo", f_programInfo}, {"reflectProgram", f_reflectProgram}, {"programReady", f_programReady}, {"reflectDrop", f_reflectDrop}, {"shaderInfo", f_shaderInfo},
   };
   for (auto& h : hand) wgl::installFn(ctx, gl, h.name, h.cb);
+  pgc::install(ctx, native, svc);
   // The GL thread's decoders, and the ring for the JS encoders (runtime/src/webgl/queue.gen.js).
   glq::registerOp(glq::kFirstGenerated, wgl::execQueued);
   glq::registerOp(kOpBufferData, h_bufferData); glq::registerOp(kOpBufferSubData, h_bufferSubData);
