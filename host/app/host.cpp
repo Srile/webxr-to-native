@@ -159,7 +159,16 @@ bool Host::startJs() {
 #ifdef HOST_V8_INTL
   startIntl(app_->config);
 #endif
-  if (!Engine::initPlatform(std::move(snapshot), GcScheduler::v8Flags(gcCfg_))) return false;
+  // An XR frame's budgets (tick). A/B without repacking: `adb shell setprop debug.webxr.pumpbudget <ms>`,
+  // `debug.webxr.taskbudget <ms>` (0 = none) override host.json.
+  pumpBudgetMs_ = gcCfg_.enabled ? gcCfg_.pumpBudgetMs : 0.0;
+  taskBudgetMs_ = std::max(0.0, config_.at("js").n("taskBudgetMs", 0));
+  { char v[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.webxr.pumpbudget", v) > 0 && atof(v) >= 0) pumpBudgetMs_ = atof(v);
+    if (__system_property_get("debug.webxr.taskbudget", v) > 0 && atof(v) >= 0) taskBudgetMs_ = atof(v); }
+  if (pumpBudgetMs_ > 0 || taskBudgetMs_ > 0) HOST_LOGI("xr frame budgets: V8 tasks %.1f ms, loop tasks and timers %.1f ms (0: none)", pumpBudgetMs_, taskBudgetMs_);
+  const int v8Threads = std::clamp((int)config_.at("js").n("v8Threads", Engine::kDefaultThreads), 1, 8);
+  if (!Engine::initPlatform(std::move(snapshot), GcScheduler::v8Flags(gcCfg_), v8Threads)) return false;
   { v8::ResourceConstraints rc; GcScheduler::constrain(gcCfg_, rc); if (!engine_.create(gcCfg_.enabled ? &rc : nullptr)) return false; }
   jsUp_ = true; boot::mark(boot::kV8);
   gc_.attach(engine_.isolate(), gcCfg_);
@@ -680,9 +689,14 @@ bool Host::tick() {
   if (!phone_ && jsUp_) updateVisibility();
   if (xrRendering) xrTick();
   else flatTick();
-  if (jsUp_) { engine_.pump(); audioTick(svc_); platformTick(svc_); store_.tick(loop_.now()); }
-  double next = loop_.runOnce();
-  if (jsUp_) engine_.pump();
+  // Presenting XR, with a budget set (host.json gc.pumpBudgetMs, js.taskBudgetMs; none by default): V8's own
+  // foreground tasks and the loop's tasks and timers each stop when theirs is spent, and the rest waits for the
+  // next frame. Flat frames, a hidden page and the time between sessions run everything, as ever.
+  const double pumpBudgetMs = xrRendering ? pumpBudgetMs_ : 0.0;
+  double pumpUsedMs = 0.0;
+  if (jsUp_) { pumpUsedMs = engine_.pump(pumpBudgetMs); audioTick(svc_); platformTick(svc_); store_.tick(loop_.now()); }
+  double next = loop_.runOnce(nullptr, xrRendering ? taskBudgetMs_ : 0.0);
+  if (jsUp_) engine_.pump(remainingPumpBudget(pumpBudgetMs, pumpUsedMs));
   // The rest of this frame's slack (until the predicted next xrWaitFrame wake, minus a margin) goes to V8's idle GC.
   if (jsUp_) {
     if (xrRendering) gc_.idleUntil(xr_.lastWakeMs() + xr_.framePeriodMs());

@@ -18,6 +18,7 @@
 //  - GC prologue/epilogue callbacks count pauses per type and per phase
 //    (pre-submit = between xrWaitFrame's return and xrEndFrame's return); no
 //    allocation in them.
+#include "js/gc_policy.h"
 #include <cstdint>
 #include <string>
 #include <v8.h>
@@ -26,13 +27,7 @@ namespace host {
 
 struct Json;
 
-struct GcConfig {
-  bool enabled = true;         // host.json gc.enabled: false = V8 defaults, counters only
-  int semiSpaceMB = 16;        // gc.semiSpaceMB: young generation = 3 × this (two semi-spaces + new large-object space)
-  double minorFraction = 0.25; // gc.minorAfterSubmit: scavenge after submit when new space is fuller than this (0 = every frame, <0 off)
-  bool idle = true;            // gc.idle: hand the post-submit slack to V8
-  double idleMarginMs = 2.0;   // gc.idleMarginMs: stop this long before the predicted xrWaitFrame wake
-  std::string flags;           // gc.flags: extra V8 flags, appended last (they win)
+struct GcConfig : GcPolicyConfig {
   static GcConfig fromJson(const Json& gc);
 };
 
@@ -72,7 +67,7 @@ class GcScheduler {
   bool inFrame_ = false;
   // nesting stack of open pauses (mark-compact runs weak callbacks inside its own pause)
   static constexpr int kDepth = 8;
-  double startMs_[kDepth] = {}; uint8_t startPhase_[kDepth] = {}; int depth_ = 0;
+  double startMs_[kDepth] = {}; uint8_t startPhase_[kDepth] = {}; uint8_t startKind_[kDepth] = {}; int depth_ = 0;
   // [phase 0 post / 1 pre][kind]
   int count_[2][kKinds] = {}; double maxMs_[2] = {0, 0}; double totalMs_[2] = {0, 0};
   int forced_ = 0; double idleMs_ = 0;
