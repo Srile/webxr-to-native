@@ -82,6 +82,7 @@ bool Host::startJs() {
   // Keyed on the build (V8 and its flags): another V8 never takes these.
   if (config_.at("debug").bo("codeCache", true)) { codeCache_.init(filesDir_ + "/code-cache", std::string(v8::V8::GetVersion()) + "|" + flags + "|" HOST_PLATFORM_NAME); svc_.codeCache = &codeCache_; }
   svc_.packageName = config_.at("app").s("package", "webxr-host");
+  svc_.appBuild = config_.at("app").s("version", "") + "|" HOST_PLATFORM_NAME;
   svc_.pageInput = true; svc_.flatScaled = true;  // the flat page gets the window's pointer and keys, its canvas scaled into the window
   touch::configure(config_, assets_, /*touchScreen=*/false);  // a window host shows them only when host.json says desktop
   svc_.xrBegin = [this](const Json& o, Json& out) { return xrBegin(o, out); };
