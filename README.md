@@ -387,6 +387,8 @@ leaves one off carries none of its native code or permissions, and its page does
 | `media.camera` | `false` | `getUserMedia` for video: the passthrough cameras of a Quest 3 or 3S; adds the `HEADSET_CAMERA` permission, asked for on first use |
 | `js.intl` | `false` | Android: link the V8 with ICU (+4.5 MB APK) for `Intl`; the other hosts always have it |
 | `js.workerHeapMB` | `512` | each worker's JS heap limit: a worker that reaches it is terminated with an `error` event on its `Worker`, instead of taking the app down |
+| `js.taskBudgetMs` | `0` | XR frames: the most time per frame for what the page has queued (fetch and decode completions, worker messages, timers); the rest waits for the next frame, in order. `0` runs everything due, every frame. Due timers keep half of it whatever the tasks cost, the first task and the first due timer of a frame always run, and nothing is held back for more than 250 ms. `adb shell setprop debug.webxr.taskbudget <ms>` overrides it |
+| `js.v8Threads` | `2` | V8's thread pool (concurrent marking and sweeping, background compiles), shared by the page and its workers; 1 to 8 |
 | `xr.autoEnter` | `false` | grant the page's `offerSession` at launch (enter XR without a click) |
 | `xr.preferredRate` | the runtime's | display refresh rate to ask for (72, 80, 90, 120) |
 | `xr.foveation` | the page's | fixed foveation 0..1, overriding what the page sets |
@@ -406,6 +408,9 @@ leaves one off carries none of its native code or permissions, and its page does
 | `gl.multiDrawIndirect` | `true` | `WEBGL_multi_draw` as one indirect draw per call where the driver can |
 | `gl.withholdExtensions` | `[]` | WebGL extension names to hide from the page |
 | `gc.*` | | when V8 collects garbage: `enabled`, `semiSpaceMB` (16), `minorAfterSubmit` (0.25), `idle`, `idleMarginMs`, `flags` |
+| `gc.memoryReducer` | `true` | `false`: V8 runs without its memory reducer (`--no-memory-reducer`), the idle-time mark-compact that gives memory back once the page allocates little, and lowers the heap's limit with it |
+| `gc.pumpBudgetMs` | `0` | XR frames: the most time per frame for V8's own foreground tasks (incremental-marking steps mostly), the rest waiting for the next frame; `0` runs all that are queued. One always runs. `adb shell setprop debug.webxr.pumpbudget <ms>` overrides it |
+| `gc.initialOldMB` | V8's | the old generation's first limit. V8 lowers it again after the first scavenges; `"flags": "--initial-old-space-size=<MB>"` pins it, for the workers too |
 | `audio.elements` | `false` | `<audio>` / `new Audio()` play through the Web Audio graph (fetched and decoded whole) |
 | `video.elements` | `false` | `<video>` plays WebM files with VP9 or VP8 (libvpx is built for Android on first need by `tools/setup-video.sh`; macOS and Linux link the system's: `brew install libvpx pkg-config`, `libvpx-dev`) |
 | `video.hardware` | `true` | Android: decode with the platform's hardware decoder (MediaCodec) where it has one for the codec; `false`: libvpx always |
@@ -510,7 +515,7 @@ ANGLE slice, plus 10 to 17 GB of checkouts. Each archive carries the licences of
 npm run test:runtime                                   # the JS runtime against fake natives (node --test)
 cmake -S host -B build-tests -G Ninja -DHOST_TESTS=ON && ninja -C build-tests
 # no Ninja on PATH? the SDK's: -DCMAKE_MAKE_PROGRAM="$(ls tools/sdk/android/cmake/*/bin/ninja)"
-for t in json_test loop_test audio_test image_test raster_test gl_queue_test render_models_test anchors_test camera_test storage_test video_test; do build-tests/$t; done
+for t in json_test loop_test gc_policy_test audio_test image_test raster_test gl_queue_test render_models_test anchors_test camera_test storage_test video_test; do build-tests/$t; done
 node tools/test.mjs                                    # on a headset: every app in apps/ against its expected.png
 ```
 

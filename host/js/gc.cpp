@@ -26,7 +26,6 @@ GcConfig GcConfig::fromJson(const Json& gc) {
 }
 
 std::string GcScheduler::v8Flags(const GcConfig& c) {
-  // RequestGarbageCollectionForTesting CHECKs FLAG_expose_gc; the private name keeps `gc` off the page's global.
   return buildV8GcFlags(c, kGcGlobal);
 }
 
@@ -37,9 +36,7 @@ void GcScheduler::constrain(const GcConfig& c, v8::ResourceConstraints& rc) {
   const size_t young = (size_t)c.semiSpaceMB * 3 * 1024 * 1024;
   rc.set_max_young_generation_size_in_bytes(young);
   rc.set_initial_young_generation_size_in_bytes(young);
-  if (c.initialOldMB > 0) {
-    rc.set_initial_old_generation_size_in_bytes((size_t)c.initialOldMB * 1024 * 1024);
-  }
+  if (c.initialOldMB > 0) rc.set_initial_old_generation_size_in_bytes((size_t)c.initialOldMB * 1024 * 1024);
 }
 
 double GcScheduler::steadyMs() {
@@ -54,9 +51,10 @@ void GcScheduler::attach(v8::Isolate* iso, const GcConfig& c) {
   iso->AddGCPrologueCallback(&GcScheduler::prologue, this, v8::kGCTypeAll);
   iso->AddGCEpilogueCallback(&GcScheduler::epilogue, this, v8::kGCTypeAll);
   v8::HeapSpaceStatistics s; size_t cap = 0; if (newSpaceIndex_ >= 0 && iso->GetHeapSpaceStatistics(&s, newSpaceIndex_)) cap = s.space_used_size() + s.space_available_size();
-  HOST_LOGI("gc: %s, semi-space %d MB (new space %.1f MB), initial-old %d MB, scavenge after submit %s%.2f, idle %s (margin %.1f ms), memory-reducer %s, pump-budget %.1f ms%s%s",
-            c.enabled ? "post-submit" : "V8 defaults", c.semiSpaceMB, cap / 1048576.0, c.initialOldMB, canForce_ ? "above " : "off ", canForce_ ? c.minorFraction : 0.0,
-            c.idle ? "on" : "off", c.idleMarginMs, c.memoryReducer ? "on" : "off", c.pumpBudgetMs, c.flags.empty() ? "" : ", flags ", c.flags.c_str());
+  HOST_LOGI("gc: %s, semi-space %d MB (new space %.1f MB), scavenge after submit %s%.2f, idle %s (margin %.1f ms)%s%s",
+            c.enabled ? "post-submit" : "V8 defaults", c.semiSpaceMB, cap / 1048576.0, canForce_ ? "above " : "off ", canForce_ ? c.minorFraction : 0.0,
+            c.idle ? "on" : "off", c.idleMarginMs, c.flags.empty() ? "" : ", flags ", c.flags.c_str());
+  if (c.enabled && (!c.memoryReducer || c.initialOldMB > 0)) HOST_LOGI("gc: memory reducer %s, initial old generation %d MB (0: V8's)", c.memoryReducer ? "on" : "off", c.initialOldMB);
 }
 
 void GcScheduler::detach() {

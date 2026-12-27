@@ -102,7 +102,7 @@ void Rejections::flush() {
 
 v8::Platform* Engine::platform() { return platform_.get(); }
 
-bool Engine::initPlatform(std::string snapshot, const std::string& flags) {
+bool Engine::initPlatform(std::string snapshot, const std::string& flags, int threads) {
   if (platform_) return true;
   snapshot_ = std::move(snapshot);
   if (!snapshot_.empty()) { startup_.data = snapshot_.data(); startup_.raw_size = (int)snapshot_.size(); v8::V8::SetSnapshotDataBlob(&startup_); }
@@ -115,7 +115,10 @@ bool Engine::initPlatform(std::string snapshot, const std::string& flags) {
   v8::V8::SetFlagsFromString("--turbo-fast-api-calls");
   if (!flags.empty()) { v8::V8::SetFlagsFromString(flags.c_str(), flags.size()); HOST_LOGI("V8 flags: %s", flags.c_str()); }
   // Idle tasks on: the host hands V8 the slack after each frame submit (v8::platform::RunIdleTasks, js/gc.cpp).
-  platform_ = v8::platform::NewDefaultPlatform(4, v8::platform::IdleTaskSupport::kEnabled);
+  // host.json js.v8Threads: V8's pool for concurrent marking and sweeping and background compiles, shared by the
+  // page and every worker.
+  if (threads != kDefaultThreads) HOST_LOGI("V8 pool threads: %d (host.json js.v8Threads)", threads);
+  platform_ = v8::platform::NewDefaultPlatform(threads, v8::platform::IdleTaskSupport::kEnabled);
   v8::V8::InitializePlatform(platform_.get());
   if (!v8::V8::Initialize()) { HOST_LOGE("V8::Initialize failed"); return false; }
   HOST_LOGI("V8 %s", v8::V8::GetVersion());
@@ -246,6 +249,8 @@ double Engine::pump(double budgetMs) {
     while (v8::platform::PumpMessageLoop(platform_.get(), isolate_, v8::platform::MessageLoopBehavior::kDoNotWait)) {}
     return 0.0;
   }
+  // With a budget: V8's incremental-marking task posts itself again when it has more to do, so pumping until the
+  // queue is empty runs a whole marking cycle in one frame. One task runs per call; at least one always does.
   const double t0 = GcScheduler::steadyMs();
   double elapsed = 0.0;
   while (v8::platform::PumpMessageLoop(platform_.get(), isolate_, v8::platform::MessageLoopBehavior::kDoNotWait)) {

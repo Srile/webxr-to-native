@@ -45,7 +45,8 @@ class Engine {
  public:
   // snapshot: contents of snapshot_blob.bin (kept alive by the engine). flags: V8 flags, set before
   // V8::Initialize (GcScheduler::v8Flags). The platform runs with idle-task support (GcScheduler::idleUntil).
-  static bool initPlatform(std::string snapshot, const std::string& flags = std::string());
+  static constexpr int kDefaultThreads = 2;
+  static bool initPlatform(std::string snapshot, const std::string& flags = std::string(), int threads = kDefaultThreads);
   static void shutdownPlatform();
   static v8::ArrayBuffer::Allocator* sharedAllocator();
   static v8::Platform* platform();
@@ -63,7 +64,9 @@ class Engine {
   Rejections& rejections() { return rejections_; }
   // Run f inside isolate/handle/context scopes with a TryCatch; reports exceptions.
   bool run(const std::function<void(v8::Isolate*, v8::Local<v8::Context>)>& f);
-  double pump(double budgetMs = 0.0);  // microtask checkpoint + platform message loop (0 = unlimited, <0 = microtasks only)
+  // Microtask checkpoint + V8's foreground tasks (the platform message loop): all that are queued, or with a
+  // budget until that many ms are gone (<0: microtasks only). Returns the ms the budgeted tasks took.
+  double pump(double budgetMs = 0.0);
   void reportException(v8::TryCatch& tc);
   static std::string toStdString(v8::Isolate* iso, v8::Local<v8::Value> v);
 

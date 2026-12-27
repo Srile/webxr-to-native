@@ -69,7 +69,9 @@ bool Host::startJs() {
 #ifdef HOST_V8_FLAGS
   flags = flags.empty() ? std::string(HOST_V8_FLAGS) : std::string(HOST_V8_FLAGS) + " " + flags;  // the platform's own (iOS: --jitless)
 #endif
-  if (!Engine::initPlatform(std::string(), flags)) return false;
+  pumpBudgetMs_ = gcCfg_.enabled ? gcCfg_.pumpBudgetMs : 0.0;
+  taskBudgetMs_ = std::max(0.0, config_.at("js").n("taskBudgetMs", 0));
+  if (!Engine::initPlatform(std::string(), flags, std::clamp((int)config_.at("js").n("v8Threads", Engine::kDefaultThreads), 1, 8))) return false;
   { v8::ResourceConstraints rc; GcScheduler::constrain(gcCfg_, rc); if (!engine_.create(gcCfg_.enabled ? &rc : nullptr)) return false; }
   jsUp_ = true; boot::mark(boot::kV8);
   gc_.attach(engine_.isolate(), gcCfg_);
@@ -290,9 +292,11 @@ bool Host::tick() {
   const bool xrRendering = xrUp_ && xrActive_ && xr_.sessionRunning();
   dom::setAccepting(!xrRendering);  // in XR the window's input drives the emulated controllers instead
   if (xrRendering) xrTick(); else flatTick();
-  engine_.pump(); audioTick(svc_); platformTick(svc_); store_.tick(loop_.now());
-  double next = loop_.runOnce();
-  engine_.pump();
+  // An XR frame's budgets, as on Android (app/host.cpp tick): none unless host.json sets them.
+  const double pumpBudgetMs = xrRendering ? pumpBudgetMs_ : 0.0;
+  const double pumpUsedMs = engine_.pump(pumpBudgetMs); audioTick(svc_); platformTick(svc_); store_.tick(loop_.now());
+  double next = loop_.runOnce(nullptr, xrRendering ? taskBudgetMs_ : 0.0);
+  engine_.pump(remainingPumpBudget(pumpBudgetMs, pumpUsedMs));
   if (xrRendering) gc_.idleUntil(xr_.lastWakeMs() + xr_.framePeriodMs());
   else { gc_.idleUntil(GcScheduler::steadyMs() + (lastFlat_ + 16.0 - loop_.now())); double wait = next < 0 ? 4 : std::min(next, 4.0); std::this_thread::sleep_for(std::chrono::microseconds((int)(wait * 1000))); }
   return !exit_;
