@@ -101,9 +101,6 @@ export class WebGL2RenderingContext {
     this._mdi = new MultiDrawIndirect(native)   // WEBGL_multi_draw as indirect draws; _mdi.attrib = the reserved draw-id attribute (-1: none)
     this._vao = null                           // the bound WebGLVertexArrayObject (null = default VAO), for multidraw.js
     this._activeQueries = new Map()            // target → the WebGLQuery begun on it (deleteQuery)
-    const initW = (canvas && canvas.width) | 0, initH = (canvas && canvas.height) | 0
-    this._vp = [0, 0, initW, initH]; this._sc = [0, 0, initW, initH]; this._scOn = false
-    this._xrTex = null; this._xrDynW = 0; this._xrDynH = 0; this._xrDynEyeStride = 0; this._xrDynActive = false
   }
 
   // ---- secondary contexts (index.js): the default framebuffer is an FBO sized to the canvas ----
@@ -324,63 +321,10 @@ export class WebGL2RenderingContext {
   __hostXrFrameStart() {}
   _noteAttach(texture, rec) {
     if (!texture || !texture._opaque || this._reattaching) return
-    this._xrTex = texture
     rec.fbo = this._boundFb(rec.target)
     const list = texture._attachments
-    let found = false
-    for (let i = 0; i < list.length; i++) if (list[i].fbo === rec.fbo && list[i].attachment === rec.attachment) { list[i] = rec; found = true; break }
-    if (!found) list.push(rec)
-    if (this._xrDynW > 0) this._syncXrDynState()
-  }
-  _isXrOpaqueDrawFb() {
-    const x = this._xrTex
-    if (!x || !x._attachments || !x._attachments.length) return false
-    const fbo = this._boundFb(GL.DRAW_FRAMEBUFFER)
-    if (!fbo) return false
-    const list = x._attachments
-    for (let i = 0; i < list.length; i++) if (list[i].fbo === fbo) return true
-    return false
-  }
-  _applyXrDynViewport() {
-    const w = this._xrDynW, h = this._xrDynH, stride = this._xrDynEyeStride
-    const vx = this._vp[0], vy = this._vp[1], vw = this._vp[2], vh = this._vp[3]
-    const ex = (stride > 0 && vx >= stride) ? stride : 0
-    const x0 = Math.max(ex, Math.min(ex + w, vx))
-    const y0 = Math.max(0, Math.min(h, vy))
-    const cw = Math.max(0, Math.min(ex + w - x0, vw))
-    const ch = Math.max(0, Math.min(h - y0, vh))
-    N.viewport(x0, y0, cw, ch)
-  }
-  _applyXrDynScissor() {
-    if (!this._scOn) return
-    const w = this._xrDynW, h = this._xrDynH, stride = this._xrDynEyeStride
-    const ex = (stride > 0 && this._vp[0] >= stride) ? stride : 0
-    const sx = this._sc[0], sy = this._sc[1], sw = this._sc[2], sh = this._sc[3]
-    const x0 = Math.max(ex, sx), y0 = Math.max(0, sy)
-    const x1 = Math.min(ex + w, sx + sw), y1 = Math.min(h, sy + sh)
-    N.scissor(x0, y0, Math.max(0, x1 - x0), Math.max(0, y1 - y0))
-  }
-  _syncXrDynState() {
-    if (this._reattaching) return
-    const want = this._xrDynW > 0 && this._xrDynH > 0 && this._isXrOpaqueDrawFb()
-    if (want) {
-      this._xrDynActive = true
-      this._applyXrDynViewport()
-      if (this._scOn) this._applyXrDynScissor()
-    } else if (this._xrDynActive) {
-      this._xrDynActive = false
-      N.viewport(this._vp[0], this._vp[1], this._vp[2], this._vp[3])
-      N.scissor(this._sc[0], this._sc[1], this._sc[2], this._sc[3])
-    }
-  }
-  // Called per XR frame by webxr/index.js: when w,h > 0 (< eye extent), clamps glViewport and active glScissor
-  // while drawing into an XR projection swapchain FBO, leaving non-XR FBOs untouched and preserving fast glClear.
-  _setXrDynamicRect(w, h, eyeStride = 0) {
-    w |= 0; h |= 0; eyeStride |= 0
-    if (w <= 0 || h <= 0) { w = 0; h = 0; eyeStride = 0 }
-    if (w === this._xrDynW && h === this._xrDynH && eyeStride === this._xrDynEyeStride) return
-    this._xrDynW = w; this._xrDynH = h; this._xrDynEyeStride = eyeStride
-    this._syncXrDynState()
+    for (let i = 0; i < list.length; i++) if (list[i].fbo === rec.fbo && list[i].attachment === rec.attachment) { list[i] = rec; return }
+    list.push(rec)
   }
   _reattachOpaque(tex) {
     const name = tex._name
@@ -408,6 +352,8 @@ export class WebGL2RenderingContext {
   }
   // End-of-frame TBDR hint for XR projection layer FBOs (multiview/single-sample): discard depth+stencil attachments
   // before xrEndFrame so Adreno skips GMEM-to-DRAM depth/stencil writes (colour is preserved; swapchain is never detached).
+  // Only for a game that asks (host.json xr.invalidateLayerDepth, webxr/index.js): a page that keeps depth from one
+  // frame to the next (xr.clearFrame false), or samples the depth texture it attached there, would lose it.
   _invalidateOpaqueDepth(tex) {
     if (!tex || !tex._attachments || !tex._attachments.length) return
     if (typeof N.invalidateFramebuffer !== 'function') return
@@ -425,7 +371,7 @@ export class WebGL2RenderingContext {
     seen.clear()
     for (let i = 0; i < list.length; i++) {
       const fbo = list[i].fbo
-      if (!fbo || seen.has(fbo)) continue
+      if (!fbo || seen.has(fbo) || !this._objs.framebuffer.has(fbo)) continue
       seen.add(fbo)
       if (!saved) {
         if (onThread) N.glqSaveFb()
@@ -471,36 +417,6 @@ export class WebGL2RenderingContext {
     this._ensureCurrent()
     N.bindFramebuffer(target, framebuffer ? framebuffer._name : this._fbo ? this._fbo._name : 0)
     if (this._srgbRawFb !== null && target !== GL.READ_FRAMEBUFFER) srgbWrites(framebuffer !== this._srgbRawFb)
-    if (target !== GL.READ_FRAMEBUFFER && (this._xrDynW > 0 || this._xrDynActive)) this._syncXrDynState()
-  }
-  viewport(x, y, w, h) {
-    this._ensureCurrent()
-    x |= 0; y |= 0; w |= 0; h |= 0
-    this._vp[0] = x; this._vp[1] = y; this._vp[2] = w; this._vp[3] = h
-    if (this._xrDynActive) { this._applyXrDynViewport(); if (this._xrDynEyeStride > 0) this._applyXrDynScissor(); return }
-    N.viewport(x, y, w, h)
-  }
-  scissor(x, y, w, h) {
-    this._ensureCurrent()
-    x |= 0; y |= 0; w |= 0; h |= 0
-    this._sc[0] = x; this._sc[1] = y; this._sc[2] = w; this._sc[3] = h
-    if (this._xrDynActive) { this._applyXrDynScissor(); return }
-    N.scissor(x, y, w, h)
-  }
-  enable(cap) {
-    this._ensureCurrent()
-    cap >>>= 0
-    N.enable(cap)
-    if (cap === GL.SCISSOR_TEST) {
-      this._scOn = true
-      if (this._xrDynActive) this._applyXrDynScissor()
-    }
-  }
-  disable(cap) {
-    this._ensureCurrent()
-    cap >>>= 0
-    if (cap === GL.SCISSOR_TEST) this._scOn = false
-    N.disable(cap)
   }
   // An XRWebGLLayer over an sRGB swapchain (webxr/layers.js: the Quest compositor shows a 2D RGBA8 one as linear,
   // washed out). The page writes sRGB-encoded bytes into it, as into any 8-bit framebuffer, so GL's linear-to-sRGB

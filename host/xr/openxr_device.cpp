@@ -71,8 +71,9 @@ bool OpenXrDevice::createInstance(android_app* app) {
   bool fovCfg = false; opt(XR_FB_FOVEATION_CONFIGURATION_EXTENSION_NAME, fovCfg);
   opt(XR_FB_SWAPCHAIN_UPDATE_STATE_EXTENSION_NAME, extSwapUpdate_);
   opt(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME, extPerf_);
-  opt(XR_META_PERFORMANCE_METRICS_EXTENSION_NAME, extPerfMetrics_);
-  opt(XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME, extLayerSettings_);
+  // Asked for by the game only (host.json xr.perf.metrics / dynamicScale / gpuGate, xr.layerSettings.sharpen).
+  if (perfGov_.config().metrics) opt(XR_META_PERFORMANCE_METRICS_EXTENSION_NAME, extPerfMetrics_);
+  if (sharpen_ != SharpenMode::kOff) opt(XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME, extLayerSettings_);
   opt(XR_EXT_HAND_TRACKING_EXTENSION_NAME, extHand_);
   opt(XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME, extHandAim_);
   opt(XR_FB_COLOR_SPACE_EXTENSION_NAME, extColorSpace_);
@@ -398,10 +399,12 @@ void OpenXrDevice::perfFrame(XrTime predicted, XrDuration period) {
   const auto res = perfGov_.onFrame((int64_t)predicted, (int64_t)period, active, pfnPerfLevel_ != nullptr, appGpuMs, appCpuMs);
   if (res.action == PerfGovernor::Action::kBoost) {
     if (res.hasHwGpu) HOST_LOGI("perf: %d/%d frames missed (hw gpu %.2fms cpu %.2fms), boosting (dwell %d windows%s)", res.misses, res.frames, res.avgAppGpuMs, res.avgAppCpuMs, res.nextRequiredStable, res.oscillated ? ", backoff" : "");
-    else HOST_LOGI("perf: %d/%d frames missed, boosting (dwell %d windows%s)", res.misses, res.frames, res.nextRequiredStable, res.oscillated ? ", backoff" : "");
+    else if (res.oscillated) HOST_LOGI("perf: %d/%d frames missed, boosting (dwell %d windows, backoff)", res.misses, res.frames, res.nextRequiredStable);
+    else HOST_LOGI("perf: %d/%d frames missed, boosting", res.misses, res.frames);
     applyPerfLevels();
   } else if (res.action == PerfGovernor::Action::kStepDown) {
-    HOST_LOGI("perf: %d stable windows, back to %s", res.stableCount, perfLevelName(perfGov_.config().startLevel));
+    if (res.heldOut) HOST_LOGI("perf: BOOST held %d windows since the last bad one (xr.perf.maxBoostWindows), back to %s", res.heldWindows, perfLevelName(perfGov_.config().startLevel));
+    else HOST_LOGI("perf: %d stable windows, back to %s", res.stableCount, perfLevelName(perfGov_.config().startLevel));
     applyPerfLevels();
   }
   if (res.scaleChanged) {
@@ -413,21 +416,29 @@ void OpenXrDevice::perfFrame(XrTime predicted, XrDuration period) {
   }
 }
 
-void OpenXrDevice::fillRenderExtent(XrFrameInfo& out) const {
-  const int eyeW = scArray_ > 1 ? scW_ : scW_ / 2;
+// The rect offered to the page for the frame being located: the governor's scale (or the forced one) of each eye,
+// its extent a multiple of the tile alignment, in the image's lower left corner. Same thread as perfFrame.
+void OpenXrDevice::fillWantRect(XrFrameInfo& out) const {
+  out.wantRect[0] = out.wantRect[1] = out.wantRect[2] = out.wantRect[3] = 0;
   const float sc = perfGov_.currentScale();
+  if (sc >= 0.999f || scW_ <= 0 || scH_ <= 0) return;
+  const int eyeW = scArray_ > 1 ? scW_ : scW_ / 2;
   const int align = perfGov_.config().dynamicScale.align;
-  out.renderW = alignScaledExtent(eyeW, sc, align);
-  out.renderH = alignScaledExtent(scH_, sc, align);
+  const int w = alignScaledExtent(eyeW, sc, align), h = alignScaledExtent(scH_, sc, align);
+  if (w >= eyeW && h >= scH_) return;
+  out.wantRect[2] = w; out.wantRect[3] = h;
+  if (perfGov_.config().dynamicScale.centered) { out.wantRect[0] = (eyeW - w) / 2 / align * align; out.wantRect[1] = (scH_ - h) / 2 / align * align; }
 }
 
 std::string OpenXrDevice::perfLine() {
   char b[192];
-  const int eyeW = scArray_ > 1 ? scW_ : scW_ / 2;
-  const float sc = perfGov_.currentScale();
-  const int rw = alignScaledExtent(eyeW, sc, perfGov_.config().dynamicScale.align);
-  const int rh = alignScaledExtent(scH_, sc, perfGov_.config().dynamicScale.align);
-  int n = snprintf(b, sizeof b, "fov %s perf cpu %s gpu %s miss %d scale %.2f %dx%d", foveationName(fovApplied_), perfLevelName(perfLevel_[0]), perfLevelName(perfLevel_[1]), perfGov_.takeMissesStat(), sc, rw, rh);
+  int n = snprintf(b, sizeof b, "fov %s perf cpu %s gpu %s miss %d", foveationName(fovApplied_), perfLevelName(perfLevel_[0]), perfLevelName(perfLevel_[1]), perfGov_.takeMissesStat());
+  const auto& ds = perfGov_.config().dynamicScale;
+  if (ds.enabled || ds.forceScale < 0.999f) {  // the scale offered; the page's own is in the frame it submits
+    const int eyeW = scArray_ > 1 ? scW_ : scW_ / 2;
+    const float sc = perfGov_.currentScale();
+    n += snprintf(b + n, sizeof b - n, " scale %.2f %dx%d", sc, alignScaledExtent(eyeW, sc, ds.align), alignScaledExtent(scH_, sc, ds.align));
+  }
   if (perfStatGpuCount_ > 0 || perfStatCpuCount_ > 0) {
     const double avgGpu = perfStatGpuCount_ > 0 ? perfStatGpuSum_ / perfStatGpuCount_ : -1.0;
     const double avgCpu = perfStatCpuCount_ > 0 ? perfStatCpuSum_ / perfStatCpuCount_ : -1.0;
@@ -526,17 +537,26 @@ bool OpenXrDevice::beginSession() {
   const PerfConfig& pc = perfGov_.config();
   if (!extPerf_) HOST_LOGI("perf: XR_EXT_performance_settings unavailable");
   else if (!pc.enabled) HOST_LOGI("perf: levels left to the runtime (host.json xr.perf.enabled false)");
-  else { HOST_LOGI("perf: start %s, adaptive %d (window %d frames, miss ratio %.2f, stable ratio %.3f, dwell %d..%d windows, boostGpu %d)", perfLevelName(pc.startLevel), pc.adaptive, pc.window, pc.missRatio, pc.stableMissRatio, pc.stableWindows, pc.maxStableWindows, pc.boostGpu); perfLevel_[0] = perfLevel_[1] = -1; applyPerfLevels(); }
-  if (pc.dynamicScale.enabled || pc.dynamicScale.forceScale < 0.999f) HOST_LOGI("perf: dynamicScale enabled=%d forceScale=%.2f missRatio=%.2f gpuBudget=%.2f gpuRecover=%.2f steps=%zu down=%d up=%d..%d align=%d", pc.dynamicScale.enabled, pc.dynamicScale.forceScale, pc.dynamicScale.missRatio, pc.dynamicScale.gpuBudgetRatio, pc.dynamicScale.gpuRecoverRatio, pc.dynamicScale.steps.size(), pc.dynamicScale.downWindows, pc.dynamicScale.upWindows, pc.dynamicScale.maxUpWindows, pc.dynamicScale.align);
+  else { HOST_LOGI("perf: start %s, adaptive %d (window %d frames, miss ratio %.2f, %d stable windows)", perfLevelName(pc.startLevel), pc.adaptive, pc.window, pc.missRatio, pc.stableWindows); perfLevel_[0] = perfLevel_[1] = -1; applyPerfLevels(); }
+  // From here on: only what a game asked for (xr.perf.*, xr.layerSettings); a game that asked for nothing logs none of it.
+  const bool governs = extPerf_ && pfnPerfLevel_ && pc.enabled && pc.adaptive;
+  if (governs && (pc.stableMissRatio >= 0.0f || pc.backoffStep > 0 || pc.gpuGate || !pc.boostGpu))
+    HOST_LOGI("perf: stable ratio %.3f, dwell %d..%d windows (backoff %d), boost held at most %d windows, boostGpu %d, gpuGate %d", pc.stableMissRatio, pc.stableWindows, pc.maxStableWindows, pc.backoffStep, pc.maxBoostWindows, pc.boostGpu, pc.gpuGate);
   perfMetricsGpuMs_ = perfMetricsCpuMs_ = perfMetricsGpuUtil_ = -1.0f;
   perfStatGpuSum_ = perfStatCpuSum_ = perfStatUtilSum_ = 0.0;
   perfStatGpuCount_ = perfStatCpuCount_ = perfStatUtilCount_ = 0;
-  setPerfMetricsEnabled(true);
+  if (pc.metrics) { if (extPerfMetrics_) setPerfMetricsEnabled(true); else HOST_LOGI("perf metrics: XR_META_performance_metrics unavailable"); }
+  // The scale moves on measured GPU time only, at the governor's BOOST: without either it stays at 1.
+  const bool scaleOk = governs && perfMetricsActive_ && perfPathAppGpu_ != XR_NULL_PATH;
+  perfGov_.setScaleAllowed(scaleOk);
+  if (pc.dynamicScale.enabled && !scaleOk)
+    HOST_LOGW("perf: dynamicScale stays at 1.0: it needs %s", !extPerf_ || !pfnPerfLevel_ ? "XR_EXT_performance_settings" : !pc.enabled || !pc.adaptive ? "xr.perf.enabled and xr.perf.adaptive" : "the app GPU frame time of XR_META_performance_metrics");
+  if (pc.dynamicScale.enabled || pc.dynamicScale.forceScale < 0.999f) HOST_LOGI("perf: dynamicScale enabled=%d forceScale=%.2f gpuBudget=%.2f gpuRecover=%.2f steps=%zu down=%d up=%d..%d align=%d", pc.dynamicScale.enabled && scaleOk, pc.dynamicScale.forceScale, pc.dynamicScale.gpuBudgetRatio, pc.dynamicScale.gpuRecoverRatio, pc.dynamicScale.steps.size(), pc.dynamicScale.downWindows, pc.dynamicScale.upWindows, pc.dynamicScale.maxUpWindows, pc.dynamicScale.align);
   layerSettingsActive_ = false;
-  HOST_LOGI("layerSettings: ext=%d mode=%s", extLayerSettings_ ? 1 : 0, host::sharpenModeName(pc.dynamicScale.sharpen));
+  if (sharpen_ != SharpenMode::kOff) HOST_LOGI("layerSettings: sharpen %s, XR_FB_composition_layer_settings %s", host::sharpenModeName(sharpen_), extLayerSettings_ ? "present" : "absent: no sharpening");
   return true;
 }
-bool OpenXrDevice::endSession() { setPerfMetricsEnabled(false); if (beforeSessionEnd) beforeSessionEnd(); XR_CHECK(xrEndSession(session_), "xrEndSession"); running_ = false; HOST_LOGI("session ended"); return true; }
+bool OpenXrDevice::endSession() { if (perfMetricsActive_) setPerfMetricsEnabled(false); if (beforeSessionEnd) beforeSessionEnd(); XR_CHECK(xrEndSession(session_), "xrEndSession"); running_ = false; HOST_LOGI("session ended"); return true; }
 void OpenXrDevice::requestExit() { if (session_ && running_) xrRequestExitSession(session_); exitRequested_ = true; }
 
 bool OpenXrDevice::pollEvents() {
@@ -678,14 +698,14 @@ void OpenXrDevice::locateWaited(XrFrameInfo& out, double loopNowMs) {
   input_.sync(session_, base, out.displayTime, out.input);
   renderModels_.update(input_.gripSpaces(), out.displayTime);
   prof_[3] += xrNowMs() - tD;
-  out.width = scW_; out.height = scH_; out.arraySize = scArray_; fillRenderExtent(out);
+  out.width = scW_; out.height = scH_; out.arraySize = scArray_; fillWantRect(out);
   out.appGpuTimeMs = perfMetricsGpuMs_; out.appCpuTimeMs = perfMetricsCpuMs_; out.gpuUtilPct = perfMetricsGpuUtil_;
 }
 
 void OpenXrDevice::acquire(XrFrameInfo& out) {
   BindingGuard keep("xr acquire", &bindGuardHits_, bindGuardFrames_ > 0);
   const double tE = xrNowMs();
-  out.colorTexture = 0; out.width = scW_; out.height = scH_; out.arraySize = scArray_; fillRenderExtent(out);
+  out.colorTexture = 0; out.width = scW_; out.height = scH_; out.arraySize = scArray_;
   if (out.shouldRender && swapchain_) {
     XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
     if (XR_SUCCEEDED(xrAcquireSwapchainImage(swapchain_, &ai, &out.imageIndex))) {
@@ -721,27 +741,30 @@ void OpenXrDevice::endFrameGuarded(const XrFrameInfo& f, bool submit) {
   // projection layer, whose texels are then blended by their alpha — what the browser does for immersive-ar.
   XrFrameEndInfo ei{XR_TYPE_FRAME_END_INFO}; ei.displayTime = f.displayTime; ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
   if (submit && f.colorTexture && f.shouldRender) {
+    // The rect the page drew this frame's views into (f.toldRect, the dynamic scale), or the whole eye: nothing
+    // here asks the governor, which has moved on to a later frame when frames are pipelined.
+    const int fullW = scArray_ > 1 ? scW_ : scW_ / 2;
+    int rx = 0, ry = 0, rw = fullW, rh = scH_;
+    if (f.toldRect[2] > 0 && f.toldRect[3] > 0 && f.toldRect[0] >= 0 && f.toldRect[1] >= 0 && f.toldRect[0] + f.toldRect[2] <= fullW && f.toldRect[1] + f.toldRect[3] <= scH_) { rx = f.toldRect[0]; ry = f.toldRect[1]; rw = f.toldRect[2]; rh = f.toldRect[3]; }
     for (uint32_t i = 0; i < 2; ++i) {
       projViews_[i] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}; projViews_[i].pose = f.viewPose[i]; projViews_[i].fov = f.viewFov[i];
       projViews_[i].subImage.swapchain = swapchain_;
       projViews_[i].subImage.imageArrayIndex = scArray_ > 1 ? i : 0;
       int eyeW = scArray_ > 1 ? scW_ : scW_ / 2;
-      int rectW = (f.renderW > 0 && f.renderW < eyeW) ? f.renderW : eyeW;
-      int rectH = (f.renderH > 0 && f.renderH < scH_) ? f.renderH : scH_;
-      projViews_[i].subImage.imageRect.offset = {scArray_ > 1 ? 0 : (int)i * eyeW, 0};
-      projViews_[i].subImage.imageRect.extent = {rectW, rectH};
+      projViews_[i].subImage.imageRect.offset = {(scArray_ > 1 ? 0 : (int)i * eyeW) + rx, ry};
+      projViews_[i].subImage.imageRect.extent = {rw, rh};
     }
     layer.space = baseSpace(); layer.viewCount = 2; layer.views = projViews_; layer.layerFlags = 0;
-    const float curScale = currentDynamicScale();
-    const bool sharpenOn = host::shouldApplySharpening(perfGov_.config().dynamicScale.sharpen, extLayerSettings_, curScale);
+    const float curScale = (float)rw / (float)fullW;
+    const bool sharpenOn = host::shouldApplySharpening(sharpen_, extLayerSettings_, curScale);
     if (sharpenOn) {
       layerSettings.next = nullptr;
       layerSettings.layerFlags = XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SHARPENING_BIT_FB;
       layer.next = &layerSettings;
     }
-    if (sharpenOn != layerSettingsActive_) {
-      layerSettingsActive_ = sharpenOn;
-      HOST_LOGI("layerSettings: projection QUALITY_SHARPENING %s (mode=%s scale=%.2f)", sharpenOn ? "ON" : "OFF", host::sharpenModeName(perfGov_.config().dynamicScale.sharpen), curScale);
+    if (sharpenOn != layerSettingsActive_.load(std::memory_order_relaxed)) {
+      layerSettingsActive_.store(sharpenOn, std::memory_order_relaxed);
+      HOST_LOGI("layerSettings: projection QUALITY_SHARPENING %s (mode=%s scale=%.2f)", sharpenOn ? "ON" : "OFF", host::sharpenModeName(sharpen_), curScale);
     }
     ei.layerCount = 1; ei.layers = layers;
     const XrCompositionLayerBaseHeader* pt = blendAlpha_ ? scene_.passthroughLayer() : nullptr;

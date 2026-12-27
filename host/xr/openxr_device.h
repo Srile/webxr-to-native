@@ -8,6 +8,7 @@
 #include <EGL/egl.h>
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -36,7 +37,11 @@ struct XrFrameInfo {
   uint32_t colorTexture = 0;         // acquired swapchain image (GL name), valid between beginFrame and endFrame
   uint32_t imageIndex = 0;
   int width = 0, height = 0, arraySize = 1;
-  int renderW = 0, renderH = 0;      // active per-eye subImage.imageRect extent (dynamic scale <= eye extent)
+  // Dynamic scale (xr.perf.dynamicScale): a rect {x, y, w, h} inside each eye's image, w 0 = the whole eye.
+  // wantRect is what the host offers the page for this frame; toldRect is what the page was given for it, read
+  // back after its callbacks (js/xr_bind.cpp xrFrameToldRect) and the only rect endFrame submits. A page that did
+  // not ask for its viewports this frame keeps the rect it holds, and that is what is submitted.
+  int wantRect[4] = {0, 0, 0, 0}, toldRect[4] = {0, 0, 0, 0};
   float appGpuTimeMs = -1.0f;        // XR_META_performance_metrics app/gpu_frametime (< 0 when unavailable)
   float appCpuTimeMs = -1.0f;        // XR_META_performance_metrics app/cpu_frametime (< 0 when unavailable)
   float gpuUtilPct = -1.0f;          // XR_META_performance_metrics device/gpu_utilization (< 0 when unavailable)
@@ -51,7 +56,7 @@ struct XrFrameInfo {
 // Steam Frame lists sRGB formats first, the first without alpha).
 struct SwapchainDesc { bool passthrough = false; bool unpremultiplied = false; bool scene = false; bool srgbView = false; int64_t glFormat = 0x8058 /*GL_RGBA8: the browser model — the shader writes sRGB-encoded texels, no hardware encode on write*/; int width = 0, height = 0; double scale = 1.0; int arraySize = 2; int samples = 1; };  // width/height 0: recommended × scale, read at creation
 
-// PerfConfig lives in xr/perf_governor.h (verified to match OpenXR enum values).
+// XR_EXT_performance_settings: PerfConfig lives in xr/perf_governor.h (verified to match OpenXR enum values).
 static_assert(kPerfLevelPowerSavings == XR_PERF_SETTINGS_LEVEL_POWER_SAVINGS_EXT);
 static_assert(kPerfLevelSustainedLow == XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT);
 static_assert(kPerfLevelSustainedHigh == XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
@@ -162,7 +167,8 @@ class OpenXrDevice {
   bool foveationSupported() const { return extFoveation_ && pfnCreateFov_ && pfnDestroyFov_ && pfnUpdateSwapchain_; }
   int foveationLevel() const { return fovApplied_; }  // XrFoveationLevelFB applied to the current swapchain, -1 none
   // Performance levels (XR_EXT_performance_settings)
-  void setPerfConfig(const PerfConfig& c) { perfGov_.setConfig(c); }
+  // Before createInstance: the config says which optional extensions are asked for (metrics, layer settings).
+  void setPerfConfig(const PerfConfig& c) { perfGov_.setConfig(c); sharpen_ = perfGov_.config().dynamicScale.sharpen; }
 #ifdef __ANDROID__
   // XR_KHR_android_thread_settings: tells the runtime which threads carry the frame (it raises their scheduling
   // priority). false: the extension is absent or the call failed.
@@ -197,7 +203,7 @@ class OpenXrDevice {
   float currentDynamicScale() const { return perfGov_.currentScale(); }
   bool perfBoosted() const { return perfGov_.boosted(); }
   bool layerSettingsAvailable() const { return extLayerSettings_; }
-  bool layerSettingsActive() const { return layerSettingsActive_; }
+  bool layerSettingsActive() const { return layerSettingsActive_.load(std::memory_order_relaxed); }
 
  private:
   bool beginSession();
@@ -210,7 +216,7 @@ class OpenXrDevice {
   void setPerfMetricsEnabled(bool enabled);
   bool queryPerfMetricCounter(XrPath path, float maxValid, float& outVal) const;
   void perfFrame(XrTime predicted, XrDuration period);
-  void fillRenderExtent(XrFrameInfo& out) const;
+  void fillWantRect(XrFrameInfo& out) const;
 
   android_app* app_ = nullptr;
   const char* glReqExt_ = nullptr;  // desktop: the KHR enable extension whose graphics requirements the runtime wants asked
@@ -255,7 +261,9 @@ class OpenXrDevice {
   bool extPerf_ = false; PFN_xrPerfSettingsSetPerformanceLevelEXT pfnPerfLevel_ = nullptr; PerfGovernor perfGov_;
   int perfLevel_[2] = {-1, -1}, perfCap_[2] = {XR_PERF_SETTINGS_LEVEL_BOOST_EXT, XR_PERF_SETTINGS_LEVEL_BOOST_EXT};
   bool extPerfMetrics_ = false, perfMetricsActive_ = false;
-  bool extLayerSettings_ = false, layerSettingsActive_ = false;
+  // The governor, the metrics and the offered scale live on the thread that waits for frames; the submit (the GL
+  // thread, when frames are pipelined) reads none of them: only the frame it is given, sharpen_ and its own flag.
+  bool extLayerSettings_ = false; SharpenMode sharpen_ = SharpenMode::kOff; std::atomic<bool> layerSettingsActive_{false};
   PFN_xrEnumeratePerformanceMetricsCounterPathsMETA pfnEnumPerfPaths_ = nullptr;
   PFN_xrSetPerformanceMetricsStateMETA pfnSetPerfState_ = nullptr;
   PFN_xrQueryPerformanceMetricsCounterMETA pfnQueryPerfCounter_ = nullptr;

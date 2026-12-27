@@ -3,6 +3,12 @@
 // GLES-safe OpenXR subImage.imageRect dynamic viewport scaling, XR_META_performance_metrics
 // hardware GPU/CPU gating (with sentinel clamping), and XR_FB_composition_layer_settings sharpening policy.
 // Pure C++ (no OpenXR headers) so host/tests/perf_governor_test.cpp runs directly on any host.
+//
+// A default PerfConfig is the governor the host always had: BOOST over a window with missRatio of its frames
+// missed, back after stableWindows (5) windows under that ratio. Everything else here is asked for in host.json
+// (xr.perf.*, README): the stricter stable ratio, the backoff, the GPU gate, the metrics and the dynamic scale.
+// Whatever holds BOOST (stressed windows, a saturated GPU, a reduced scale), it is given up maxBoostWindows after
+// the last bad window: a game that settles just under its budget does not run hot for the rest of the session.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -47,10 +53,11 @@ inline int alignScaledExtent(int full, float scale, int align = 16) {
 
 enum class SharpenMode { kOff, kScaled, kAlways };
 
+// "off" | "scaled" (only while the dynamic scale is under 1; "auto" is the same) | "always" ("on"). Anything else: off.
 inline SharpenMode parseSharpenMode(const std::string& s) {
-  if (s == "off" || s == "false" || s == "0") return SharpenMode::kOff;
   if (s == "always" || s == "on" || s == "1") return SharpenMode::kAlways;
-  return SharpenMode::kScaled;
+  if (s == "scaled" || s == "auto") return SharpenMode::kScaled;
+  return SharpenMode::kOff;
 }
 
 inline const char* sharpenModeName(SharpenMode m) {
@@ -70,16 +77,16 @@ inline bool shouldApplySharpening(SharpenMode mode, bool extAvailable, float cur
 struct DynamicScaleConfig {
   bool enabled = false;                                    // opt-in via host.json xr.perf.dynamicScale.enabled
   std::vector<float> steps = {1.0f, 0.90f, 0.82f, 0.78f};  // descending scale ladder, index 0 = 1.0
-  float missRatio = 0.15f;                                 // fallback miss threshold (>=15%) when hardware GPU metrics are absent
   int downWindows = 3;                                     // consecutive bad windows while already at BOOST GPU
   int upWindows = 15;                                      // consecutive clean windows before stepping back up
   int backoffStep = 10;                                    // extra clean windows added on scale-up oscillation
   int maxUpWindows = 45;                                   // upward dwell cap after repeated oscillations
   int align = 16;                                          // pixel tile alignment (Adreno GMEM)
+  bool centered = false;                                   // the scaled rect in the middle of the eye's image instead of its lower left corner
   float forceScale = 1.0f;                                 // debug override (< 1.0 forces fixed scale)
   float gpuBudgetRatio = 0.85f;                            // XR_META_performance_metrics app_gpu_time / frameBudget threshold confirming GPU saturation
   float gpuRecoverRatio = 0.70f;                           // app_gpu_time / frameBudget ceiling required to step scale back up
-  SharpenMode sharpen = SharpenMode::kScaled;              // XR_FB_composition_layer_settings QUALITY_SHARPENING mode ("off"|"scaled"|"always")
+  SharpenMode sharpen = SharpenMode::kOff;                 // XR_FB_composition_layer_settings QUALITY_SHARPENING mode ("off"|"scaled"|"always")
 };
 
 struct PerfConfig {
@@ -88,12 +95,15 @@ struct PerfConfig {
   int startLevel = kPerfLevelSustainedHigh;
   int window = 90;                // frames per evaluation window (~1 s at 90 Hz)
   float missRatio = 0.05f;        // window is bad when missed frames >= max(1, floor(ratio * window))
-  float stableMissRatio = 0.012f; // while boosted, window counts as stable only when misses <= floor(ratio * window) (<= 1/90)
-  int stableWindows = 20;         // consecutive clean windows (~20 s at 90 Hz) before stepping down from BOOST
-  int backoffStep = 10;           // extra clean windows added when a downshift re-boosts within relockWindows
+  float stableMissRatio = -1.0f;  // while boosted, a window is stable with misses <= floor(ratio * window); < 0: every window that is not bad
+  int stableWindows = 5;          // consecutive stable windows (~5 s at 90 Hz) before stepping down from BOOST
+  int backoffStep = 0;            // extra stable windows asked when a downshift re-boosts within relockWindows (0: none)
   int maxStableWindows = 60;      // dwell cap after repeated oscillations (~60 s at 90 Hz)
   int relockWindows = 3;          // re-boosting within this many windows of a downshift counts as oscillation
+  int maxBoostWindows = 60;       // BOOST is given up this many windows after the last bad one, whatever else holds it
   bool boostGpu = true;           // whether BOOST also raises GPU (false: CPU-only boost)
+  bool metrics = false;           // read XR_META_performance_metrics each frame (app GPU/CPU frame time, GPU utilisation)
+  bool gpuGate = false;           // a window with the app's GPU time over dynamicScale.gpuBudgetRatio is not stable (needs metrics)
   DynamicScaleConfig dynamicScale;
 };
 
@@ -108,6 +118,8 @@ class PerfGovernor {
     int stableCount = 0;
     int nextRequiredStable = 0;
     bool oscillated = false;
+    bool heldOut = false;        // kStepDown because maxBoostWindows passed since the last bad window, not on stable windows
+    int heldWindows = 0;
     bool scaleChanged = false;
     float scale = 1.0f;
     bool scaleOscillated = false;
@@ -123,14 +135,12 @@ class PerfGovernor {
     if (cfg_.stableWindows < 1) cfg_.stableWindows = 1;
     if (cfg_.backoffStep < 0) cfg_.backoffStep = 0;
     if (cfg_.maxStableWindows < cfg_.stableWindows) cfg_.maxStableWindows = cfg_.stableWindows;
+    if (cfg_.maxBoostWindows < cfg_.maxStableWindows) cfg_.maxBoostWindows = cfg_.maxStableWindows;
     if (cfg_.relockWindows < 0) cfg_.relockWindows = 0;
-    if (cfg_.stableMissRatio < 0.0f) cfg_.stableMissRatio = 0.0f;
     requiredStable_ = std::clamp(requiredStable_, cfg_.stableWindows, cfg_.maxStableWindows);
 
     // Sanitize dynamicScale config.
     auto& ds = cfg_.dynamicScale;
-    if (ds.missRatio < cfg_.missRatio) ds.missRatio = cfg_.missRatio;
-    if (ds.missRatio > 0.95f) ds.missRatio = 0.95f;
     if (ds.downWindows < 1) ds.downWindows = 1;
     if (ds.upWindows < 1) ds.upWindows = 1;
     if (ds.backoffStep < 0) ds.backoffStep = 0;
@@ -157,12 +167,17 @@ class PerfGovernor {
 
   const PerfConfig& config() const { return cfg_; }
 
+  // The dynamic scale can only ever move with hardware GPU timing behind it: `on` once the metrics are being read.
+  void setScaleAllowed(bool on) { scaleAllowed_ = on; if (!on) scaleIdx_ = 0; }
+  bool scaleAllowed() const { return scaleAllowed_; }
+
   void resetSession() {
     lastPredicted_ = 0;
     winFrames_ = 0;
     winMisses_ = 0;
     stable_ = 0;
     boost_ = false;
+    sinceBad_ = 0;
     requiredStable_ = cfg_.stableWindows;
     sinceDownshift_ = -1;
     shClean_ = 0;
@@ -180,12 +195,14 @@ class PerfGovernor {
   }
 
   // Per frame, no allocation: a frame whose predicted display time moved by more than 1.5 periods missed at least one
-  // vsync. Over each window: bad (misses >= missRatio) -> BOOST; requiredStable clean windows (misses <= stableMissRatio)
-  // in a row -> back to startLevel. Intermediate misses while boosted reset the clean streak instead of stepping down,
-  // and an immediate re-boost within relockWindows extends the next dwell by backoffStep up to maxStableWindows.
-  // When dynamicScale is enabled (and not forced), stepping down requires downWindows consecutive bad windows while
-  // ALREADY at BOOST GPU clock; stepping back up requires requiredScaleUp clean windows per notch, and BOOST is held
-  // until scale returns to 1.0x.
+  // vsync. Over each window: bad (misses >= missRatio) -> BOOST; requiredStable stable windows in a row -> back to
+  // startLevel. With stableMissRatio set, the windows between it and missRatio reset the streak instead of counting,
+  // and with backoffStep a re-boost within relockWindows of a downshift extends the next dwell, up to
+  // maxStableWindows. BOOST never outlives maxBoostWindows windows without a bad one.
+  // The dynamic scale (enabled, allowed and not forced) steps down only on hardware evidence: downWindows bad windows
+  // in a row while ALREADY at BOOST with the app's GPU time at gpuBudgetRatio of the frame; missed frames alone (a
+  // CPU-bound page) never lower it. It steps back up after requiredScaleUp windows with the GPU time under
+  // gpuRecoverRatio, one notch at a time, boosted or not.
   StepResult onFrame(int64_t predicted, int64_t period, bool sessionActive, bool canAdjust,
                      float appGpuTimeMs = -1.0f, float appCpuTimeMs = -1.0f) {
     StepResult out;
@@ -196,17 +213,16 @@ class PerfGovernor {
       missesStat_++;
     }
     lastPredicted_ = predicted;
+    if (!cfg_.enabled || !cfg_.adaptive || !canAdjust) return out;
     if (period > 0) winPeriodNs_ = period;
     if (isValidPerfMetricMs(appGpuTimeMs)) { winGpuSumMs_ += appGpuTimeMs; winGpuCount_++; }
     if (isValidPerfMetricMs(appCpuTimeMs)) { winCpuSumMs_ += appCpuTimeMs; winCpuCount_++; }
-    if (!cfg_.enabled || !cfg_.adaptive || !canAdjust) return out;
     if (++winFrames_ < cfg_.window) return out;
 
     const int boostThreshold = std::max(1, (int)(cfg_.missRatio * cfg_.window));
-    const int stableMax = std::max(0, (int)(cfg_.stableMissRatio * cfg_.window));
+    const int stableMax = cfg_.stableMissRatio < 0.0f ? boostThreshold - 1 : std::min(boostThreshold - 1, (int)(cfg_.stableMissRatio * cfg_.window));
     const auto& ds = cfg_.dynamicScale;
-    const int scaleDownThreshold = std::max(boostThreshold, (int)(ds.missRatio * cfg_.window));
-    const bool dynActive = ds.enabled && ds.forceScale >= 0.999f && ds.steps.size() > 1;
+    const bool dynActive = ds.enabled && scaleAllowed_ && ds.forceScale >= 0.999f && ds.steps.size() > 1;
     const float budgetMs = winPeriodNs_ > 0 ? (float)((double)winPeriodNs_ / 1e6) : (1000.0f / 72.0f);
     const bool hasHwGpu = winGpuCount_ > 0;
     const float avgGpuMs = hasHwGpu ? (float)(winGpuSumMs_ / (double)winGpuCount_) : -1.0f;
@@ -224,6 +240,7 @@ class PerfGovernor {
       const bool wasBoosted = boost_;
       stable_ = 0;
       shClean_ = 0;
+      sinceBad_ = 0;
       if (!boost_) {
         if (sinceDownshift_ >= 0 && sinceDownshift_ < cfg_.relockWindows && cfg_.backoffStep > 0) {
           requiredStable_ = std::min(cfg_.maxStableWindows, requiredStable_ + cfg_.backoffStep);
@@ -235,10 +252,9 @@ class PerfGovernor {
       }
       if (dynActive) {
         scaleFullClean_ = 0;
-        // When hardware GPU timing is available (XR_META_performance_metrics), only step down resolution
-        // when GPU fill time is genuinely near/above the frame budget (never on pure CPU/JS/GC spikes).
-        // When hardware timing is unavailable (Linux/non-Meta), fall back to the severe missRatio threshold.
-        const bool wantScaleDown = wasBoosted && cfg_.boostGpu && (hasHwGpu ? gpuSaturated : (winMisses_ >= scaleDownThreshold));
+        // Resolution steps down only when the GPU time is measured near or above the frame budget: never on missed
+        // frames alone (a CPU, JS or GC spike, or a page that is CPU-bound all along).
+        const bool wantScaleDown = wasBoosted && cfg_.boostGpu && gpuSaturated;
         if (wantScaleDown) {
           scaleCleanStreak_ = 0;
           if (sinceScaleUp_ >= 0 && sinceScaleUp_ < cfg_.relockWindows && ds.backoffStep > 0) {
@@ -258,57 +274,47 @@ class PerfGovernor {
           if (sinceScaleUp_ >= 0) sinceScaleUp_++;
           // Even while CPU-bound (missed frames >= boostThreshold), if hardware GPU timing proves clear
           // GPU headroom, recover dynamic resolution back toward 1.0x while holding BOOST clocks.
-          if (scaleIdx_ > 0 && hasHwGpu && gpuHeadroomClean) {
-            if (++scaleCleanStreak_ >= requiredScaleUp_) {
-              scaleIdx_--;
-              scaleCleanStreak_ = 0;
-              sinceScaleUp_ = 0;
-              out.scaleChanged = true;
-            }
-          } else {
-            scaleCleanStreak_ = 0;
-          }
+          if (scaleIdx_ > 0 && hasHwGpu && gpuHeadroomClean) scaleCleanWindow(out);
+          else scaleCleanStreak_ = 0;
         }
       }
     } else if (boost_) {
+      bool release = false;
+      sinceBad_++;
       scaleBadStreak_ = 0;
       if (sinceScaleUp_ >= 0) sinceScaleUp_++;
       if (dynActive && scaleIdx_ > 0) {
         // Hold BOOST clock while resolution is scaled down; recover scale back to 1.0x first once GPU has headroom.
         stable_ = 0;
-        if (hasHwGpu ? gpuHeadroomClean : (winMisses_ <= stableMax)) {
-          if (++scaleCleanStreak_ >= requiredScaleUp_) {
-            scaleIdx_--;
-            scaleCleanStreak_ = 0;
-            sinceScaleUp_ = 0;
-            out.scaleChanged = true;
-          }
-        } else {
-          scaleCleanStreak_ = 0;
-        }
-      } else if (winMisses_ <= stableMax && !gpuSaturated) {
+        if (hasHwGpu ? gpuHeadroomClean : (winMisses_ <= stableMax)) scaleCleanWindow(out);
+        else scaleCleanStreak_ = 0;
+      } else if (winMisses_ <= stableMax && !(cfg_.gpuGate && gpuSaturated)) {
         if (dynActive && requiredScaleUp_ > ds.upWindows && ++scaleFullClean_ >= requiredScaleUp_) {
           requiredScaleUp_ = std::max(ds.upWindows, requiredScaleUp_ - ds.backoffStep);
           scaleFullClean_ = 0;
         }
-        if (++stable_ >= requiredStable_) {
-          out.action = Action::kStepDown;
-          out.stableCount = stable_;
-          boost_ = false;
-          stable_ = 0;
-          sinceDownshift_ = 0;
-          shClean_ = 0;
-        }
+        if (++stable_ >= requiredStable_) { release = true; out.stableCount = stable_; }
       } else {
         // Stressed window (stableMax < misses < boostThreshold or GPU still saturated): remain boosted.
         stable_ = 0;
         scaleFullClean_ = 0;
       }
+      // The bound on all of the above: this long without a bad window and BOOST goes, at whatever scale.
+      if (!release && sinceBad_ >= std::max(cfg_.maxBoostWindows, requiredStable_)) { release = true; out.heldOut = true; out.heldWindows = sinceBad_; }
+      if (release) {
+        out.action = Action::kStepDown;
+        boost_ = false;
+        stable_ = 0;
+        sinceDownshift_ = 0;
+        shClean_ = 0;
+      }
     } else {
       scaleBadStreak_ = 0;
-      scaleCleanStreak_ = 0;
       if (sinceDownshift_ >= 0) sinceDownshift_++;
       if (sinceScaleUp_ >= 0) sinceScaleUp_++;
+      // A scale left reduced when BOOST was given up still recovers once the GPU has headroom.
+      if (dynActive && scaleIdx_ > 0 && winMisses_ <= stableMax && gpuHeadroomClean) scaleCleanWindow(out);
+      else scaleCleanStreak_ = 0;
       if (winMisses_ <= stableMax) {
         if (requiredStable_ > cfg_.stableWindows && ++shClean_ >= requiredStable_) {
           requiredStable_ = std::max(cfg_.stableWindows, requiredStable_ - cfg_.backoffStep);
@@ -345,7 +351,7 @@ class PerfGovernor {
 
   float currentScale() const {
     if (cfg_.dynamicScale.forceScale < 0.999f) return cfg_.dynamicScale.forceScale;
-    if (!cfg_.dynamicScale.enabled || cfg_.dynamicScale.steps.empty()) return 1.0f;
+    if (!cfg_.dynamicScale.enabled || !scaleAllowed_ || cfg_.dynamicScale.steps.empty()) return 1.0f;
     return cfg_.dynamicScale.steps[scaleIdx_];
   }
 
@@ -356,13 +362,24 @@ class PerfGovernor {
   int takeMissesStat() { int m = missesStat_; missesStat_ = 0; return m; }
 
  private:
+  // One more window with GPU headroom at a reduced scale: a notch back up after requiredScaleUp_ of them in a row.
+  void scaleCleanWindow(StepResult& out) {
+    if (++scaleCleanStreak_ < requiredScaleUp_) return;
+    scaleIdx_--;
+    scaleCleanStreak_ = 0;
+    sinceScaleUp_ = 0;
+    out.scaleChanged = true;
+  }
+
   PerfConfig cfg_;
   bool boost_ = false;
+  bool scaleAllowed_ = true;
   int winFrames_ = 0;
   int winMisses_ = 0;
   int stable_ = 0;
+  int sinceBad_ = 0;
   int missesStat_ = 0;
-  int requiredStable_ = 20;
+  int requiredStable_ = 5;
   int sinceDownshift_ = -1;
   int shClean_ = 0;
   int scaleIdx_ = 0;

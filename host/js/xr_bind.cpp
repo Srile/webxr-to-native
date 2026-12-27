@@ -15,7 +15,7 @@ HostServices* g_svc = nullptr;
 v8::Global<v8::Function> g_onFrame, g_onEvent;
 v8::Global<v8::Float64Array> g_frame; v8::Global<v8::Float32Array> g_input;
 double* g_framePtr = nullptr; float* g_inputPtr = nullptr;
-constexpr int FRAME_LEN = 45, HAND_STRIDE = 288, GAZE_LEN = 16, INPUT_LEN = 2 * HAND_STRIDE + GAZE_LEN;  // record.js I.*
+constexpr int FRAME_LEN = 51, HAND_STRIDE = 288, GAZE_LEN = 16, INPUT_LEN = 2 * HAND_STRIDE + GAZE_LEN;  // record.js I.*
 
 void ensureRecords(v8::Isolate* iso) {
   if (!g_frame.IsEmpty()) return;
@@ -255,8 +255,10 @@ void xrDispatchFrame(v8::Isolate* iso, v8::Local<v8::Context> ctx, const XrFrame
   for (int v = 0; v < 2; ++v) { const auto& vw = f.views[v]; double* o = r + 8 + v * 11; for (int i = 0; i < 3; ++i) o[i] = vw.pos[i]; for (int i = 0; i < 4; ++i) o[3 + i] = vw.quat[i]; o[7] = vw.fovL; o[8] = vw.fovR; o[9] = vw.fovU; o[10] = vw.fovD; }
   for (int i = 0; i < 3; ++i) r[30 + i] = f.localInBasePos[i]; for (int i = 0; i < 4; ++i) r[33 + i] = f.localInBaseQuat[i];
   r[37] = g_svc->xr ? g_svc->xr->refreshRate() : 0; r[38] = baseIsStage ? 1 : 0; r[39] = f.sceneGeneration;
-  r[40] = f.renderW; r[41] = f.renderH;
-  r[42] = f.appGpuTimeMs; r[43] = f.appCpuTimeMs; r[44] = f.gpuUtilPct;
+  // The dynamic scale: the rect offered (F.WANT_*), and the runtime's answer (F.TOLD_*), cleared here and read back
+  // after the callbacks by xrFrameToldRect. Then the performance metrics (-1: not being read).
+  for (int i = 0; i < 4; ++i) { r[40 + i] = f.wantRect[i]; r[44 + i] = 0; }
+  r[48] = f.appGpuTimeMs; r[49] = f.appCpuTimeMs; r[50] = f.gpuUtilPct;
   for (int h = 0; h < 2; ++h) {
     const XrHandState& hs = f.input.hand[h]; float* o = g_inputPtr + h * HAND_STRIDE;
     o[0] = hs.active; o[1] = hs.handTracked; o[2] = hs.grip.valid; for (int i = 0; i < 3; ++i) o[3 + i] = hs.grip.pos[i]; for (int i = 0; i < 4; ++i) o[6 + i] = hs.grip.quat[i];
@@ -281,6 +283,13 @@ void xrDispatchFrame(v8::Isolate* iso, v8::Local<v8::Context> ctx, const XrFrame
   (void)g_onFrame.Get(iso)->Call(ctx, ctx->Global(), 2, argv);
   if (tc.HasCaught()) g_svc->engine->reportException(tc);
   iso->PerformMicrotaskCheckpoint();
+}
+
+// After xrDispatchFrame: the rect the page was given for this frame's views, for the submit. All zero (the whole eye)
+// when the runtime wrote none: no page, no session, or a page that holds full-size viewports.
+void xrFrameToldRect(XrFrameInfo& f) {
+  const double* r = g_framePtr;
+  for (int i = 0; i < 4; ++i) { const double v = r && !g_onFrame.IsEmpty() ? r[44 + i] : 0; f.toldRect[i] = v > 0 && v < 65536 ? (int)v : 0; }
 }
 
 void xrDispatchEvent(v8::Isolate* iso, v8::Local<v8::Context> ctx, const char* type, double a, double b) {

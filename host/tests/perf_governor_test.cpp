@@ -11,23 +11,56 @@ using host::PerfGovernor;
 
 static constexpr int64_t kPeriodNs = 11111111;  // 90 Hz
 
-static PerfGovernor::StepResult runWindow(PerfGovernor& gov, int64_t& t, int frames, int misses) {
+static PerfGovernor::StepResult runWindow(PerfGovernor& gov, int64_t& t, int frames, int misses, float gpuMs = -1.0f) {
   PerfGovernor::StepResult last{};
   for (int i = 0; i < frames; ++i) {
     t += (i < misses) ? (kPeriodNs * 2) : kPeriodNs;
-    last = gov.onFrame(t, kPeriodNs, true, true);
+    last = gov.onFrame(t, kPeriodNs, true, true, gpuMs);
   }
   return last;
 }
 
+// The hysteresis a game asks for in host.json (xr.perf.stableWindows / stableMissRatio / backoffStep): not the default.
+static PerfConfig tuned() {
+  PerfConfig cfg;
+  cfg.stableWindows = 20;
+  cfg.stableMissRatio = 0.012f;
+  cfg.backoffStep = 10;
+  return cfg;
+}
+
 int main() {
-  // 1. Default config starts at SUSTAINED_HIGH, escalates on >= 5% misses, and requires 20 clean (<= 1/90) windows to step down.
+  // 0. A default config is the governor the host had before this file: BOOST over a window with 5% of its frames
+  // missed, back after 5 windows under that ratio in a row (4 misses in 90 still count as stable), no backoff, and no
+  // GPU gate even when frame times say the GPU is at its budget.
   {
     PerfGovernor gov;
     PerfConfig cfg;
-    assert(cfg.startLevel == host::kPerfLevelSustainedHigh);
-    assert(cfg.stableWindows == 20);
-    assert(cfg.backoffStep == 10);
+    assert(cfg.enabled && cfg.adaptive && cfg.startLevel == host::kPerfLevelSustainedHigh);
+    assert(cfg.window == 90 && cfg.missRatio == 0.05f && cfg.stableWindows == 5);
+    assert(cfg.stableMissRatio < 0.0f && cfg.backoffStep == 0 && !cfg.metrics && !cfg.gpuGate && !cfg.dynamicScale.enabled);
+    assert(cfg.dynamicScale.sharpen == host::SharpenMode::kOff);
+    gov.setConfig(cfg);
+    gov.resetSession();
+    int64_t t = 100000000;
+    assert(runWindow(gov, t, 90, 3).action == PerfGovernor::Action::kNone && !gov.boosted());
+    assert(runWindow(gov, t, 90, 4).action == PerfGovernor::Action::kBoost);
+    for (int w = 0; w < 4; ++w) assert(runWindow(gov, t, 90, 3, 10.5f).action == PerfGovernor::Action::kNone && gov.boosted());
+    auto r = runWindow(gov, t, 90, 3, 10.5f);  // 10.5 ms of GPU in an 11.1 ms frame: saturated, and not looked at
+    assert(r.action == PerfGovernor::Action::kStepDown && r.stableCount == 5 && !r.heldOut && !gov.boosted());
+    // a bad window while boosted restarts the count; a re-boost right after a downshift asks for no longer dwell
+    assert(runWindow(gov, t, 90, 9).action == PerfGovernor::Action::kBoost && gov.requiredStableWindows() == 5);
+    for (int w = 0; w < 3; ++w) assert(runWindow(gov, t, 90, 0).action == PerfGovernor::Action::kNone);
+    assert(runWindow(gov, t, 90, 4).action == PerfGovernor::Action::kNone && gov.boosted());
+    for (int w = 0; w < 4; ++w) assert(runWindow(gov, t, 90, 0).action == PerfGovernor::Action::kNone);
+    assert(runWindow(gov, t, 90, 0).action == PerfGovernor::Action::kStepDown);
+    assert(gov.currentScale() == 1.0f);
+  }
+
+  // 1. Tuned: escalates on >= 5% misses, and requires 20 clean (<= 1/90) windows to step down.
+  {
+    PerfGovernor gov;
+    PerfConfig cfg = tuned();
     assert(cfg.maxStableWindows == 60);
     gov.setConfig(cfg);
     gov.resetSession();
@@ -75,7 +108,7 @@ int main() {
   // 2. Oscillation backoff: re-boosting within relockWindows extends dwell 20 -> 30 and decays after sustained clean SH.
   {
     PerfGovernor gov;
-    PerfConfig cfg;
+    PerfConfig cfg = tuned();
     gov.setConfig(cfg);
     gov.resetSession();
     int64_t t = 100000000;
@@ -138,7 +171,8 @@ int main() {
     assert(host::alignScaledExtent(1680, 0.10f, 16) == host::alignScaledExtent(1680, 0.50f, 16));
   }
 
-  // 6. Dynamic scale stays pinned at 1.0x on occasional spikes (never steps down before BOOST + downWindows).
+  // 6. Dynamic scale stays pinned at 1.0x without GPU timing, whatever is missed: a page held at half rate by its
+  // CPU misses every frame and keeps its resolution.
   {
     PerfGovernor gov;
     PerfConfig cfg;
@@ -155,10 +189,13 @@ int main() {
     assert(!runWindow(gov, t, 90, 15).scaleChanged);
     assert(!runWindow(gov, t, 90, 15).scaleChanged);
     assert(gov.currentScale() == 1.0f);
+    for (int w = 0; w < 30; ++w) assert(!runWindow(gov, t, 90, 89).scaleChanged && gov.boosted());
+    for (int w = 0; w < 30; ++w) assert(!runWindow(gov, t, 90, 89, 4.0f).scaleChanged);  // measured: the GPU idles
+    assert(gov.currentScale() == 1.0f && gov.scaleIndex() == 0);
     assert(!runWindow(gov, t, 90, 0).scaleChanged && gov.currentScale() == 1.0f);
   }
 
-  // 7. Sustained misses at BOOST step scale down 1.0 -> 0.90 -> 0.82 -> 0.78, hold BOOST until 1.0x, and back off on oscillation.
+  // 7. Sustained misses at BOOST with the GPU at its budget (10.2 of 11.1 ms) step scale down 1.0 -> 0.90 -> 0.82 -> 0.78, hold BOOST until 1.0x, and back off on oscillation.
   {
     PerfGovernor gov;
     PerfConfig cfg;
@@ -172,21 +209,21 @@ int main() {
     gov.resetSession();
     int64_t t = 100000000;
 
-    assert(runWindow(gov, t, 90, 6).action == PerfGovernor::Action::kBoost);
+    assert(runWindow(gov, t, 90, 6, 10.2f).action == PerfGovernor::Action::kBoost);
     assert(gov.currentScale() == 1.0f);
 
-    assert(!runWindow(gov, t, 90, 15).scaleChanged);
-    assert(!runWindow(gov, t, 90, 15).scaleChanged);
-    auto r = runWindow(gov, t, 90, 15);
+    assert(!runWindow(gov, t, 90, 15, 10.2f).scaleChanged);
+    assert(!runWindow(gov, t, 90, 15, 10.2f).scaleChanged);
+    auto r = runWindow(gov, t, 90, 15, 10.2f);
     assert(r.scaleChanged && r.scale > 0.89f && r.scale < 0.91f && gov.scaleIndex() == 1);
 
-    for (int i = 0; i < 2; ++i) assert(!runWindow(gov, t, 90, 15).scaleChanged);
-    r = runWindow(gov, t, 90, 15);
+    for (int i = 0; i < 2; ++i) assert(!runWindow(gov, t, 90, 15, 10.2f).scaleChanged);
+    r = runWindow(gov, t, 90, 15, 10.2f);
     assert(r.scaleChanged && r.scale > 0.81f && r.scale < 0.83f);
-    for (int i = 0; i < 2; ++i) assert(!runWindow(gov, t, 90, 15).scaleChanged);
-    r = runWindow(gov, t, 90, 15);
+    for (int i = 0; i < 2; ++i) assert(!runWindow(gov, t, 90, 15, 10.2f).scaleChanged);
+    r = runWindow(gov, t, 90, 15, 10.2f);
     assert(r.scaleChanged && r.scale > 0.77f && r.scale < 0.79f);
-    for (int i = 0; i < 3; ++i) assert(!runWindow(gov, t, 90, 15).scaleChanged);
+    for (int i = 0; i < 3; ++i) assert(!runWindow(gov, t, 90, 15, 10.2f).scaleChanged);
     assert(gov.scaleIndex() == 3);
 
     for (int w = 0; w < 14; ++w) {
@@ -196,7 +233,7 @@ int main() {
     r = runWindow(gov, t, 90, 0);
     assert(r.scaleChanged && gov.scaleIndex() == 2 && gov.boosted() && r.action == PerfGovernor::Action::kNone);
 
-    r = runWindow(gov, t, 90, 15);
+    r = runWindow(gov, t, 90, 15, 10.2f);
     assert(r.scaleOscillated && gov.requiredScaleUpWindows() == 25);
   }
 
@@ -259,7 +296,10 @@ int main() {
     assert(host::parseSharpenMode("off") == host::SharpenMode::kOff);
     assert(host::parseSharpenMode("scaled") == host::SharpenMode::kScaled);
     assert(host::parseSharpenMode("always") == host::SharpenMode::kAlways);
-    assert(host::parseSharpenMode("unknown") == host::SharpenMode::kScaled);
+    assert(host::parseSharpenMode("auto") == host::SharpenMode::kScaled);
+    assert(host::parseSharpenMode("on") == host::SharpenMode::kAlways);
+    assert(host::parseSharpenMode("unknown") == host::SharpenMode::kOff);
+    assert(host::parseSharpenMode("") == host::SharpenMode::kOff);
     assert(std::string(host::sharpenModeName(host::SharpenMode::kOff)) == "off");
     assert(std::string(host::sharpenModeName(host::SharpenMode::kScaled)) == "scaled");
     assert(std::string(host::sharpenModeName(host::SharpenMode::kAlways)) == "always");
@@ -406,6 +446,83 @@ int main() {
     assert(r.scaleChanged && gov.scaleIndex() == 0);
     r = run72Window(10, 12.2f, 7.0f);
     assert(r.gpuSaturated && r.scaleOscillated && gov.requiredScaleUpWindows() == 15);
+  }
+
+  // 14. The hold is bounded. A game at a steady 90 fps with 9.5 ms of GPU time (over 85% of the frame) takes one bad
+  // window. With the stable ratio and the GPU gate asked for, no window after it counts as stable; BOOST is given up
+  // all the same, maxBoostWindows after that bad window, and stays off while nothing is missed.
+  {
+    PerfGovernor gov;
+    PerfConfig cfg = tuned();
+    cfg.metrics = true; cfg.gpuGate = true;
+    assert(cfg.maxBoostWindows == 60);
+    gov.setConfig(cfg);
+    gov.resetSession();
+    int64_t t = 100000000;
+    assert(runWindow(gov, t, 90, 0, 9.5f).action == PerfGovernor::Action::kNone);
+    assert(runWindow(gov, t, 90, 30, 9.5f).action == PerfGovernor::Action::kBoost);
+    for (int w = 0; w < 59; ++w) {
+      auto r = runWindow(gov, t, 90, 0, 9.5f);
+      assert(r.gpuSaturated && r.action == PerfGovernor::Action::kNone && gov.boosted());
+    }
+    auto r = runWindow(gov, t, 90, 0, 9.5f);
+    assert(r.action == PerfGovernor::Action::kStepDown && r.heldOut && r.heldWindows == 60 && !gov.boosted());
+    assert(gov.desiredLevel(0, host::kPerfLevelBoost) == host::kPerfLevelSustainedHigh && gov.desiredLevel(1, host::kPerfLevelBoost) == host::kPerfLevelSustainedHigh);
+    for (int w = 0; w < 200; ++w) assert(runWindow(gov, t, 90, 0, 9.5f).action == PerfGovernor::Action::kNone && !gov.boosted());
+    // the same with windows that are merely stressed (2 or 3 misses in 90: over the stable ratio, under the boost one)
+    assert(runWindow(gov, t, 90, 30, 5.0f).action == PerfGovernor::Action::kBoost);
+    int held = 0;
+    while (runWindow(gov, t, 90, 2 + (held & 1), 5.0f).action == PerfGovernor::Action::kNone) { ++held; assert(held < 1000); }
+    assert(!gov.boosted() && held == gov.config().maxBoostWindows - 1);
+    // with headroom, the gate lets go after the stable windows asked for
+    assert(runWindow(gov, t, 90, 30, 5.0f).action == PerfGovernor::Action::kBoost);
+    held = 0;
+    while (runWindow(gov, t, 90, 0, 5.0f).action == PerfGovernor::Action::kNone) { ++held; assert(held < 1000); }
+    assert(!gov.boosted() && held == gov.requiredStableWindows() - 1);
+  }
+
+  // 15. A scale left reduced does not pin BOOST either: BOOST goes at the bound, and the scale still climbs back,
+  // notch by notch, once the GPU has headroom, without BOOST.
+  {
+    PerfGovernor gov;
+    PerfConfig cfg;
+    cfg.metrics = true;
+    cfg.dynamicScale.enabled = true;
+    cfg.dynamicScale.downWindows = 1;
+    cfg.dynamicScale.upWindows = 5;
+    gov.setConfig(cfg);
+    gov.resetSession();
+    int64_t t = 100000000;
+    assert(runWindow(gov, t, 90, 20, 11.0f).action == PerfGovernor::Action::kBoost);
+    assert(runWindow(gov, t, 90, 20, 11.0f).scaleChanged && gov.scaleIndex() == 1);
+    assert(runWindow(gov, t, 90, 20, 10.5f).scaleChanged && gov.scaleIndex() == 2);
+    // 8.5 ms at the reduced scale: neither saturated nor under the recover ratio (7.8 ms). Holds for 60 windows.
+    for (int w = 0; w < 59; ++w) { auto r = runWindow(gov, t, 90, 0, 8.5f); assert(r.action == PerfGovernor::Action::kNone && !r.scaleChanged && gov.boosted()); }
+    auto r = runWindow(gov, t, 90, 0, 8.5f);
+    assert(r.action == PerfGovernor::Action::kStepDown && r.heldOut && !gov.boosted() && gov.scaleIndex() == 2);
+    for (int w = 0; w < 100; ++w) assert(!runWindow(gov, t, 90, 0, 8.5f).scaleChanged && !gov.boosted());
+    for (int w = 0; w < 4; ++w) assert(!runWindow(gov, t, 90, 0, 6.0f).scaleChanged);
+    assert(runWindow(gov, t, 90, 0, 6.0f).scaleChanged && gov.scaleIndex() == 1 && !gov.boosted());
+    for (int w = 0; w < 4; ++w) assert(!runWindow(gov, t, 90, 0, 6.0f).scaleChanged);
+    assert(runWindow(gov, t, 90, 0, 6.0f).scaleChanged && gov.scaleIndex() == 0 && gov.currentScale() == 1.0f);
+  }
+
+  // 16. No metrics to go by (the extension absent, or xr.perf off): the scale is not allowed to move, and says 1.
+  {
+    PerfGovernor gov;
+    PerfConfig cfg;
+    cfg.dynamicScale.enabled = true;
+    cfg.dynamicScale.downWindows = 1;
+    gov.setConfig(cfg);
+    gov.setScaleAllowed(false);
+    gov.resetSession();
+    int64_t t = 100000000;
+    for (int w = 0; w < 10; ++w) assert(!runWindow(gov, t, 90, 20, 11.0f).scaleChanged);
+    assert(gov.currentScale() == 1.0f && gov.boosted());
+    // forced (debug.webxr.scale) it is fixed regardless
+    cfg.dynamicScale.forceScale = 0.8f;
+    gov.setConfig(cfg);
+    assert(gov.currentScale() > 0.79f && gov.currentScale() < 0.81f);
   }
 
   std::puts("perf_governor_test: ok");
