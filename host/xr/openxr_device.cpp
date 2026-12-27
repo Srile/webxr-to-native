@@ -5,8 +5,10 @@
 #include "gl/binding_guard.h"
 #ifdef __ANDROID__
 #include <android_native_app_glue.h>
+#include <sys/system_properties.h>
 #endif
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <algorithm>
@@ -328,6 +330,10 @@ std::string OpenXrDevice::perfLine() {
 
 bool OpenXrDevice::createSwapchain(const SwapchainDesc& d) {
   destroySwapchain();
+#ifdef __ANDROID__
+  { char v[PROP_VALUE_MAX] = {}; debugWaitTimeoutEvery_ = __system_property_get("debug.webxr.swapwaittimeout", v) > 0 ? atoi(v) : 0; }
+  if (debugWaitTimeoutEvery_ > 0) HOST_LOGW("swapchain: every %d. image wait is left out and counts as timed out (debug.webxr.swapwaittimeout)", debugWaitTimeoutEvery_);
+#endif
   BindingGuard keep("swapchain");  // the runtime leaves its images' binding behind (gl/binding_guard.h)
   bindGuardFrames_ = kBindGuardFrames;  // and again on each image's first acquire / release / submit
   if (rates_.empty()) enumerateRefreshRates();  // a session created with the headset off lists none; ask again now
@@ -565,16 +571,18 @@ void OpenXrDevice::acquire(XrFrameInfo& out) {
   const double tE = xrNowMs();
   out.colorTexture = 0; out.swapchainSerial = 0; out.width = scW_; out.height = scH_; out.arraySize = scArray_;
   if (out.shouldRender && swapchain_) {
-    int waitRes = 0;
+    int waitRes = 0; XrResult acquireRes = XR_SUCCESS;
     const auto st = swapchainAcquireAndWait(
         scWait_, scImages_.size(), out.imageIndex,
         [&](uint32_t& idx) -> int {
           XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-          const XrResult ar = xrAcquireSwapchainImage(swapchain_, &ai, &idx);
-          if (XR_FAILED(ar)) HOST_LOGW("xrAcquireSwapchainImage: %s", xrResultName(instance_, ar));
-          return (int)ar;
+          acquireRes = xrAcquireSwapchainImage(swapchain_, &ai, &idx);
+          return (int)acquireRes;
         },
         [&]() -> int {
+          // debug.webxr.swapwaittimeout N: every Nth wait is not made and counts as timed out, which the runtime
+          // cannot be made to do on demand (the image stays acquired; the next frame's wait is the real one).
+          if (debugWaitTimeoutEvery_ > 0 && ++debugWaits_ % (uint32_t)debugWaitTimeoutEvery_ == 0) return (int)XR_TIMEOUT_EXPIRED;
           XrSwapchainImageWaitInfo wi2{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO}; wi2.timeout = kSwapchainWaitNs;
           return (int)xrWaitSwapchainImage(swapchain_, &wi2);
         },
@@ -584,7 +592,12 @@ void OpenXrDevice::acquire(XrFrameInfo& out) {
         },
         &waitRes);
     if (st == SwapchainAcquireStatus::kReady) { out.colorTexture = scImages_[out.imageIndex]; out.swapchainSerial = swapchainSerial_; }
-    else if (st != SwapchainAcquireStatus::kAcquireFailed) HOST_LOGW("xrWaitSwapchainImage: %s", xrResultName(instance_, (XrResult)waitRes));
+    // A failure that lasts comes back every frame (72 to 120 a second): logged at the 1st, 2nd, 4th, 8th ... one.
+    else if (const uint32_t n = ++scNoImage_; (n & (n - 1)) == 0) {
+      if (st == SwapchainAcquireStatus::kAcquireFailed) HOST_LOGW("xrAcquireSwapchainImage: %s; no image for this frame (%u so far)", xrResultName(instance_, acquireRes), n);
+      else if (st == SwapchainAcquireStatus::kInvalidIndex) HOST_LOGW("xrAcquireSwapchainImage: an index past the swapchain's %zu images; no image for this frame (%u so far)", scImages_.size(), n);
+      else HOST_LOGW("xrWaitSwapchainImage: %s; no image for this frame (%u so far)", xrResultName(instance_, (XrResult)waitRes), n);
+    }
     if (st != SwapchainAcquireStatus::kAcquireFailed) { prof_[4] += xrNowMs() - tE; profN_++; }
   }
 }

@@ -210,6 +210,7 @@ class OpenXrDevice {
   XrSwapchain swapchain_ = XR_NULL_HANDLE;
   std::vector<uint32_t> scImages_;
   SwapchainWaitState scWait_;
+  uint32_t scNoImage_ = 0, debugWaits_ = 0; int debugWaitTimeoutEvery_ = 0;  // frames without an image (the log's throttle); debug.webxr.swapwaittimeout
   std::vector<uint32_t> scViews_;  // RGBA8 views of the images (SwapchainDesc::srgbView), deleted with the swapchain
   int scW_ = 0, scH_ = 0, scArray_ = 1, recW_ = 0, recH_ = 0, viewCount_ = 2;
   int64_t scFormat_ = 0;
