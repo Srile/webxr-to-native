@@ -115,8 +115,9 @@ development and experiments; the Quest is the main target, and the Steam Frame r
   - `index.html`'s classic inline scripts, run before the entry as in a browser (opt-in: `web.inlineScripts`).
   - `navigator.userAgent` reads like Quest Browser's (Chrome for Android's in a phone build).
   - `navigator.horizon` exposes the Meta Platform SDK (entitlement, user, age category, leaderboards,
-    achievements, in-app purchases) in a Quest build whose `host.json` sets `app.metaAppId`. The SDK's loader
-    comes from Maven Central (`tools/setup.sh`) and goes into that APK only; no Java, no SDK download from Meta.
+    achievements, in-app purchases; opt-in, `platform.rateAndReview`: the store's rating prompt) in a Quest build
+    whose `host.json` sets `app.metaAppId`. The SDK's loader comes from Maven Central (`tools/setup.sh`) and goes
+    into that APK only; no Java, no SDK download from Meta.
   - In-app purchases the way a Horizon Store PWA makes them in Quest Browser: the Digital Goods API
     (`getDigitalGoodsService('https://quest.meta.com/billing')`: `getDetails`, `listPurchases`, `consume`) and a
     `PaymentRequest` for the checkout, so a shop written for the PWA runs as it is. The same calls by SKU are
@@ -251,6 +252,46 @@ The store answers only for an app and a viewer it knows: the add-ons defined in 
 "In-app purchases and/or downloadable content" granted in the app's Data Use Checkup, and a viewer entitled to
 the app. Where the SDK cannot initialise, every call rejects.
 
+### Rate and Review
+
+With `app.metaAppId` and `platform.rateAndReview: true`, a page can ask the Horizon Store for its rating dialog,
+shown over the game ([Meta's Rate and Review](https://developers.meta.com/vr/documentation/unity/ps-rate-and-review/)):
+
+```js
+const { ok, code, message } = await navigator.horizon.rateAndReview?.() ?? {}
+```
+
+Without the key there is no `navigator.horizon.rateAndReview`. It never rejects. `ok` says the store took the
+request, which is all the store tells an app: not whether the dialog showed, and never the rating. Whether it shows
+is the store's decision. Meta's rules at the time of writing: not within 90 days of the last prompt for the app, ten
+minutes played and a visit in the last 30 days, a copy the person owns (no trial), and an app that is in the
+Production release channel only, on a headset outside the Public Test Channel. So a build from an Alpha or Beta
+channel never shows it; a test user of the app's developer organisation skips those rules. `code` is the status as
+Meta's SDKs give it to an app: `0`, `1` an error inside the platform, `2` not initialised, `3` not entitled (the
+platform then refuses the connection itself; a sideloaded build under a package name of its own gets this even
+with the app id of a game the account owns), `4` asked too often, `5` forbidden, `6` no network, `1001` to `1005`
+the store's own (`1002` "not this time"); and `-1` where there was nothing to ask (a Horizon OS without the client
+below, no answer). `message` is the platform's. Treat every answer but `ok` alike, and go on with the game.
+
+Meta asks that the prompt comes at a natural pause (a level cleared, not at launch or in the middle of play),
+that an app does not first ask whether the person likes it and prompt only those who do, and that a rating is
+never rewarded.
+
+Meta ships this request in its Unity and Android (Kotlin) SDKs only, not in the native C SDK the rest of
+`navigator.horizon` runs on. Neither of those SDKs implements it: both pass a module name, a request name and JSON
+to a class of Horizon OS (`horizonos-supplement-hzplatformclientcore`), whose APK the OS makes a shared library of
+an app that declares it. The runtime does the same over JNI, still without Java in the APK
+(`host/platform/horizon_core.cpp`), and a build with the key declares the supplement in its manifest
+(`android/app/src/metaplatform/AndroidManifest.xml`); a build without it is unchanged. The page gets this one
+request and nothing else of that class: the module, the request and the app id are the host's, and the native
+takes no argument. Meta's SDK for it asks for Horizon OS v201 or later.
+
+`apps/hello-horizon` makes the call and logs `READY` when the platform answered it. Its app id is a placeholder,
+so the answer is the platform's refusal (code `3`), which shows the way to the platform works (Quest 3, Horizon OS
+v210) but not the request. The store's answer to the request and the dialog have not been seen from this host yet:
+they need the store's build of an app the headset's account owns, so try it in yours before counting on it (the
+log says `Horizon platform client core: connected`, then `rateAndReview: request … answered with status …`).
+
 ### Anchors
 
 Nothing to configure: `anchors` is granted when asked for. A persistent handle is the anchor's UUID. The saved
@@ -370,6 +411,7 @@ leaves one off carries none of its native code or permissions, and its page does
 | `app.orientation` | `landscape` | phones: `landscape`, `portrait` or `any` |
 | `app.metaAppId` | | the app's id in Meta's Developer Dashboard, as a string of digits (`"1234…"`: a JSON number that long loses digits): `navigator.horizon` (the Platform SDK's loader goes into the APK) |
 | `app.cloudBackup` | `false` | Android Auto Backup of the app's files (`localStorage`, IndexedDB, saves), which Meta Cloud Backup syncs |
+| `platform.rateAndReview` | `false` | with `app.metaAppId`: `navigator.horizon.rateAndReview()`, the store's rating prompt; the manifest then declares Horizon OS's platform client core ([Rate and Review](#rate-and-review)) |
 | `web.dist` | | the built web app |
 | `web.entry` | from `index.html` | the module the page starts from, for an `index.html` that loads it from a classic `<script src>` (the host does not run those) |
 | `web.origin` | `https://app.local` | the page's `location.origin`; relative URLs resolve against it |
@@ -599,7 +641,7 @@ host/        the native host (C++20, CMake): app/ core/ gl/ js/ xr/ audio/ img/ 
 runtime/     the browser surface in JavaScript (runtime/src) and its tests (runtime/test)
 android/     the Gradle shell that packs the native library, the runtime and the game into an APK
 apps/        test apps (hello-xr, hello-js, hello-rtc, hello-voice, hello-intl, hello-mic, hello-camera, hello-video,
-             hello-anchors, hello-persistent-anchors, hello-shared, hello-storage, hello-sw, hello-pacing, hello-fetch, hello-layers,
+             hello-anchors, hello-persistent-anchors, hello-shared, hello-storage, hello-sw, hello-horizon, hello-pacing, hello-fetch, hello-layers,
              hello-scale, gl-bench) and the IWSDK benchmark scenes
 tools/       setup scripts, the builders (pack, mac, win, linux, ios), device, bridge, profile, test, bench
 licenses/    the licence texts of the third-party software the apps contain
