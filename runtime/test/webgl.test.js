@@ -442,6 +442,12 @@ test('an opaque texture re-attaches to the framebuffers it was attached to when 
   assert.deepEqual(re, [['framebufferTexture2D', ctx.FRAMEBUFFER, ctx.COLOR_ATTACHMENT0, ctx.TEXTURE_2D, 8, 0]], 'the same attachment, the new image')
   assert.equal(gl.calls.at(-1)[0], 'bindFramebuffer', 'the previous binding is restored after')
   gl.calls.length = 0; ctx._reattachOpaque(tex); assert.equal(gl.calls.length, 0, 'nothing to do while the name holds')
+  // a frame without an image (the acquire failed or timed out): the released one comes off, the next goes back on
+  cur = 0; gl.calls.length = 0; ctx._reattachOpaque(tex)
+  assert.deepEqual(gl.calls.filter(c => c[0] === 'framebufferTexture2D'), [['framebufferTexture2D', ctx.FRAMEBUFFER, ctx.COLOR_ATTACHMENT0, ctx.TEXTURE_2D, 0, 0]], 'detached')
+  cur = 9; gl.calls.length = 0; ctx._reattachOpaque(tex)
+  assert.deepEqual(gl.calls.filter(c => c[0] === 'framebufferTexture2D'), [['framebufferTexture2D', ctx.FRAMEBUFFER, ctx.COLOR_ATTACHMENT0, ctx.TEXTURE_2D, 9, 0]])
+  assert.equal(tex._attachments.length, 1, 'the record of where it sits is kept through the frame without an image')
 })
 
 // A page taking the XR swapchain image off its framebuffer (apps/hello-detach is the headset side of these).

@@ -59,6 +59,10 @@ void xrImageAcquired(GLuint image) {
   if (image == g_xrImage) return;
   g_xrImage = image;
   if (g_xrAttach.empty()) return;
+  // No image for this frame (the acquire failed or its wait timed out, app/host.cpp opXrBegin): the last one comes
+  // off, and on Adreno a detach of the foveated image wants the work on it flushed first, as the runtime does for
+  // its own (runtime/src/webgl/context.js _beforeAttach, _reattachOpaque).
+  if (image == 0 && g_adreno) glFlush();
   GLint draw = 0; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
   size_t keep = 0;
   for (auto& x : g_xrAttach) {
@@ -1140,7 +1144,7 @@ struct IntList { const GLint* p = nullptr; };
 bool intList(const Args& a, int i, int offIdx, int count, IntList& out) {
   View v; if (!wgl::argView(a, i, v)) return false; if (!wgl::window(a, v, offIdx, -1)) return false;
   if (v.elem != 4) { wgl::typeError(a.GetIsolate(), "WebGL: multiDraw lists must be Int32Array"); return false; }
-  if (v.len < (size_t)count * 4) { wgl::rangeError(a.GetIsolate(), "WebGL: multiDraw list shorter than drawcount"); return false; }
+  if (count < 0 || v.len < (size_t)count * 4) { wgl::rangeError(a.GetIsolate(), "WebGL: multiDraw list shorter than drawcount"); return false; }
   out.p = (const GLint*)v.data; return true;
 }
 inline void setDrawId(GLint loc, GLint i) {

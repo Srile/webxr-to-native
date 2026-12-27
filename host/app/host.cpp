@@ -56,7 +56,7 @@ static Host* g_pipeHost = nullptr;
 static XrFrameInfo g_glFrame;
 static bool g_glBegun = false;
 enum : uint32_t { kOpXrBegin = 40, kOpXrEnd = 41 };
-struct PipeEnd { XrTime displayTime; uint32_t shouldRender; int32_t rect[4]; uint32_t pad; XrPosef pose[2]; XrFovf fov[2]; };  // rect: XrFrameInfo::toldRect
+struct PipeEnd { XrTime displayTime; uint32_t shouldRender; int32_t rect[4]; uint32_t viewCount; XrPosef pose[2]; XrFovf fov[2]; };  // rect: XrFrameInfo::toldRect
 constexpr uint32_t kPipeEndWords = (uint32_t)((sizeof(PipeEnd) + 3) / 4);
 
 // host.json xr.perf (and xr.layerSettings), README. With nothing set this is the governor as it always was: BOOST
@@ -558,6 +558,9 @@ uint32_t Host::opXrBegin(const uint32_t* c) {  // [op, shouldRender]
   if (g_glBegun) {
     h->xr_.acquire(g_glFrame);
     if (g_glFrame.colorTexture) { wgl::xrImageAcquired(g_glFrame.colorTexture); if (h->invalidateAcquire_) h->invalidateAcquired(g_glFrame); }
+    // No image for a frame the page was told to draw (the acquire failed or timed out): its framebuffers lose the
+    // last one, released long since, so this frame's draws land nowhere, as when the page is handed no image at all.
+    else if (g_glFrame.shouldRender) wgl::xrImageAcquired(0);
   }
   return 2;
 }
@@ -565,7 +568,7 @@ uint32_t Host::opXrEnd(const uint32_t* c) {  // [op, PipeEnd]
   Host* h = g_pipeHost;
   PipeEnd e; memcpy(&e, c + 1, sizeof e);
   if (g_glBegun) {
-    g_glFrame.displayTime = e.displayTime; memcpy(g_glFrame.toldRect, e.rect, sizeof e.rect);
+    g_glFrame.displayTime = e.displayTime; g_glFrame.viewCount = e.viewCount; memcpy(g_glFrame.toldRect, e.rect, sizeof e.rect);
     for (int i = 0; i < 2; ++i) { g_glFrame.viewPose[i] = e.pose[i]; g_glFrame.viewFov[i] = e.fov[i]; }
     submitKeepingPageFb([&] { h->xr_.endFrame(g_glFrame, g_glFrame.shouldRender); });
   }
@@ -598,7 +601,7 @@ void Host::xrTickPipelined() {
   if (jsUp_) engine_.run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) { xrDispatchFrame(iso, ctx, f, xr_.baseIsFloor()); xrFrameToldRect(f); });
   const double t1 = loop_.now(); jsMs_ += t1 - t0;
   if (f.shouldRender && !shots_.empty()) captureShots(&g_glFrame, f.toldRect);  // a sync: reads the GL thread's frame once it has run
-  PipeEnd e{}; e.displayTime = f.displayTime; e.shouldRender = f.shouldRender; memcpy(e.rect, f.toldRect, sizeof e.rect);
+  PipeEnd e{}; e.displayTime = f.displayTime; e.shouldRender = f.shouldRender; e.viewCount = f.viewCount; memcpy(e.rect, f.toldRect, sizeof e.rect);
   for (int i = 0; i < 2; ++i) { e.pose[i] = f.viewPose[i]; e.fov[i] = f.viewFov[i]; }
   const uint32_t pos = glq::reserve(1 + kPipeEndWords); uint32_t* d = glq::data() + pos;
   d[0] = kOpXrEnd; memcpy(d + 1, &e, sizeof e); glq::commit(pos + 1 + kPipeEndWords);

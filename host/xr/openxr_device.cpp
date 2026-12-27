@@ -5,9 +5,11 @@
 #include "gl/binding_guard.h"
 #ifdef __ANDROID__
 #include <android_native_app_glue.h>
+#include <sys/system_properties.h>
 #include "android/quest_entry.h"
 #endif
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <algorithm>
@@ -22,6 +24,9 @@ static constexpr int kBindGuardFrames = 16;
 // the window hosts' implementations): its one entry point this file uses.
 static const char* kTimespecExt = "XR_KHR_convert_timespec_time";
 typedef XrResult(XRAPI_PTR* PfnTimeToTimespec)(XrInstance, XrTime, struct timespec*);
+
+// core/xr_swapchain_guard.h spells the two result codes out (its test builds without OpenXR).
+static_assert((int)XR_SUCCESS == kXrSuccess && (int)XR_TIMEOUT_EXPIRED == kXrTimeoutExpired, "xr_swapchain_guard.h: OpenXR result codes");
 
 const char* xrResultName(XrInstance inst, XrResult r) {
   static char buf[XR_MAX_RESULT_STRING_SIZE];
@@ -459,6 +464,10 @@ std::string OpenXrDevice::perfLine() {
 
 bool OpenXrDevice::createSwapchain(const SwapchainDesc& d) {
   destroySwapchain();
+#ifdef __ANDROID__
+  { char v[PROP_VALUE_MAX] = {}; debugWaitTimeoutEvery_ = __system_property_get("debug.webxr.swapwaittimeout", v) > 0 ? atoi(v) : 0; }
+  if (debugWaitTimeoutEvery_ > 0) HOST_LOGW("swapchain: every %d. image wait is left out and counts as timed out (debug.webxr.swapwaittimeout)", debugWaitTimeoutEvery_);
+#endif
   BindingGuard keep("swapchain");  // the runtime leaves its images' binding behind (gl/binding_guard.h)
   bindGuardFrames_ = kBindGuardFrames;  // and again on each image's first acquire / release / submit
   if (rates_.empty()) enumerateRefreshRates();  // a session created with the headset off lists none; ask again now
@@ -657,6 +666,7 @@ void OpenXrDevice::destroyAuxLayers() {
 }
 
 void OpenXrDevice::destroySwapchain() {
+  scWait_.reset();
   if (!scViews_.empty()) { glDeleteTextures((GLsizei)scViews_.size(), scViews_.data()); scViews_.clear(); }
   if (swapchain_) { xrDestroySwapchain(swapchain_); swapchain_ = XR_NULL_HANDLE; scImages_.clear(); }
   fovApplied_ = -1;
@@ -849,15 +859,36 @@ void OpenXrDevice::locateWaited(XrFrameInfo& out, double loopNowMs) {
 void OpenXrDevice::acquire(XrFrameInfo& out) {
   BindingGuard keep("xr acquire", &bindGuardHits_, bindGuardFrames_ > 0);
   const double tE = xrNowMs();
-  out.colorTexture = 0; out.width = scW_; out.height = scH_; out.arraySize = scArray_;
+  out.colorTexture = 0; out.swapchainSerial = 0; out.width = scW_; out.height = scH_; out.arraySize = scArray_;
   if (out.shouldRender && swapchain_) {
-    XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-    if (XR_SUCCEEDED(xrAcquireSwapchainImage(swapchain_, &ai, &out.imageIndex))) {
-      XrSwapchainImageWaitInfo wi2{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO}; wi2.timeout = XR_INFINITE_DURATION;
-      if (XR_SUCCEEDED(xrWaitSwapchainImage(swapchain_, &wi2))) out.colorTexture = scImages_[out.imageIndex];
-      else { xrReleaseSwapchainImage(swapchain_, nullptr); }
-      prof_[4] += xrNowMs() - tE; profN_++;
+    int waitRes = 0; XrResult acquireRes = XR_SUCCESS;
+    const auto st = swapchainAcquireAndWait(
+        scWait_, scImages_.size(), out.imageIndex,
+        [&](uint32_t& idx) -> int {
+          XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+          acquireRes = xrAcquireSwapchainImage(swapchain_, &ai, &idx);
+          return (int)acquireRes;
+        },
+        [&]() -> int {
+          // debug.webxr.swapwaittimeout N: every Nth wait is not made and counts as timed out, which the runtime
+          // cannot be made to do on demand (the image stays acquired; the next frame's wait is the real one).
+          if (debugWaitTimeoutEvery_ > 0 && ++debugWaits_ % (uint32_t)debugWaitTimeoutEvery_ == 0) return (int)XR_TIMEOUT_EXPIRED;
+          XrSwapchainImageWaitInfo wi2{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO}; wi2.timeout = kSwapchainWaitNs;
+          return (int)xrWaitSwapchainImage(swapchain_, &wi2);
+        },
+        [&]() {
+          XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+          xrReleaseSwapchainImage(swapchain_, &ri);
+        },
+        &waitRes);
+    if (st == SwapchainAcquireStatus::kReady) { out.colorTexture = scImages_[out.imageIndex]; out.swapchainSerial = swapchainSerial_; }
+    // A failure that lasts comes back every frame (72 to 120 a second): logged at the 1st, 2nd, 4th, 8th ... one.
+    else if (const uint32_t n = ++scNoImage_; (n & (n - 1)) == 0) {
+      if (st == SwapchainAcquireStatus::kAcquireFailed) HOST_LOGW("xrAcquireSwapchainImage: %s; no image for this frame (%u so far)", xrResultName(instance_, acquireRes), n);
+      else if (st == SwapchainAcquireStatus::kInvalidIndex) HOST_LOGW("xrAcquireSwapchainImage: an index past the swapchain's %zu images; no image for this frame (%u so far)", scImages_.size(), n);
+      else HOST_LOGW("xrWaitSwapchainImage: %s; no image for this frame (%u so far)", xrResultName(instance_, (XrResult)waitRes), n);
     }
+    if (st != SwapchainAcquireStatus::kAcquireFailed) { prof_[4] += xrNowMs() - tE; profN_++; }
   }
 }
 
@@ -877,7 +908,8 @@ void OpenXrDevice::bindGuardFrameDone() {
   bindGuardHits_ = 0;
 }
 void OpenXrDevice::endFrameGuarded(const XrFrameInfo& f, bool submit) {
-  if (f.colorTexture) { XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO}; xrReleaseSwapchainImage(swapchain_, &ri); }
+  const bool hasSwap = canReleaseEndFrameSwapchain(f.colorTexture, swapchain_ != XR_NULL_HANDLE, f.swapchainSerial, swapchainSerial_);
+  if (hasSwap) { XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO}; xrReleaseSwapchainImage(swapchain_, &ri); }
   XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
   XrCompositionLayerSettingsFB layerSettings{XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB};
   union AuxStruct { XrCompositionLayerEquirect2KHR equirect; XrCompositionLayerQuad quad; XrCompositionLayerCylinderKHR cylinder; };
@@ -893,7 +925,10 @@ void OpenXrDevice::endFrameGuarded(const XrFrameInfo& f, bool submit) {
   if (submit && f.shouldRender) {
     // What the page drew into a compositor layer's texture this frame is the layer's picture from this xrEndFrame on.
     for (auto& a : aux_) if (a.dirty && !a.dead) commitAux(a);
-    const bool projection = f.colorTexture != 0;
+    // No projection layer without this frame's image of the swapchain that is there now (none acquired, the wait
+    // timed out, or session.end() took the swapchain mid-frame) or without two located views. The page's
+    // compositor layers are listed all the same: each has its own swapchain, and its last picture is in it.
+    const bool projection = canSubmitEndFrameProjection(hasSwap, f.viewCount);
     if (projection) {
       // The rect the page drew this frame's views into (f.toldRect, the dynamic scale), or the whole eye: nothing
       // here asks the governor, which has moved on to a later frame when frames are pipelined. The compositor

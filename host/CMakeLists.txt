@@ -588,6 +588,10 @@ if(HOST_TESTS)
   add_executable(anchors_test tests/anchors_test.cpp xr/xr_anchors.cpp)
   target_include_directories(anchors_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_include_directories(anchors_test SYSTEM PRIVATE ${TP}/openxr/include)
+  # The swapchain image's bounded wait (acquire, wait, retry after a timeout) and the end-frame guards, no runtime.
+  add_executable(xr_swapchain_guard_test tests/xr_swapchain_guard_test.cpp)
+  target_include_directories(xr_swapchain_guard_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_include_directories(xr_swapchain_guard_test SYSTEM PRIVATE ${TP}/openxr/include)
   # xr.layers: the checks a compositor layer's pose, shape and layout pass before they reach xrEndFrame.
   add_executable(layers_test tests/layers_test.cpp)
   target_include_directories(layers_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
