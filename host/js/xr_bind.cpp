@@ -50,7 +50,45 @@ void xrCaps(const v8::FunctionCallbackInfo<v8::Value>& a) {
   bind::setBool(ctx, o, "capture", xr && xr->scene().captureSupported()); bind::setBool(ctx, o, "hands", xr && xr->hasHandTracking());
   bind::setBool(ctx, o, "anchors", xr && xr->anchors().supported()); bind::setBool(ctx, o, "persistentAnchors", xr && xr->anchors().persistenceSupported());
   bind::setBool(ctx, o, "shared", xr && xr->anchors().sharedSupported());
+  bind::setBool(ctx, o, "equirectLayers", xr && xr->auxSupported(kAuxEquirect)); bind::setBool(ctx, o, "quadLayers", xr && xr->auxSupported(kAuxQuad)); bind::setBool(ctx, o, "cylinderLayers", xr && xr->auxSupported(kAuxCylinder));
   a.GetReturnValue().Set(o);
+}
+// Compositor layers beside the projection layer (xr/openxr_device.h createAuxLayer; runtime/src/webxr/layers.js).
+// Creating one, and taking the image the page fills, answer from the GL thread (the page needs the layer's id and the
+// texture's name); the frame's layer order and a destroy are queued in order with the page's GL commands.
+enum : uint32_t { kOpXrLayerOrder = 42, kOpXrLayerDestroy = 43 };  // app/host.cpp has 40 and 41
+uint32_t opLayerOrder(const uint32_t* c) {  // [op, count, count x kAuxStride floats]
+  const uint32_t count = c[1];
+  if (g_svc->xr) g_svc->xr->setAuxOrder((const float*)(c + 2), (int)count);
+  return 2 + count * (uint32_t)kAuxStride;
+}
+uint32_t opLayerDestroy(const uint32_t* c) { if (g_svc->xr) g_svc->xr->destroyAuxLayer((int)c[1]); return 2; }
+void xrLayerCreate(const v8::FunctionCallbackInfo<v8::Value>& a) {  // (kind, width, height, isStatic) -> id, 0 on failure
+  const int kind = bind::i32(a, 0), w = bind::i32(a, 1), h = bind::i32(a, 2); const bool st = bind::boolean(a, 3);
+  a.GetReturnValue().Set(g_svc->xr ? glq::sync("layerCreate", [&] { return g_svc->xr->createAuxLayer(kind, w, h, st); }) : 0);
+}
+void xrLayerAcquire(const v8::FunctionCallbackInfo<v8::Value>& a) {  // (id) -> GL texture name, 0 on failure
+  const int id = bind::i32(a, 0);
+  a.GetReturnValue().Set(g_svc->xr ? glq::sync("layerAcquire", [&] { return g_svc->xr->acquireAuxImage(id); }) : 0u);
+}
+void xrLayerDestroy(const v8::FunctionCallbackInfo<v8::Value>& a) {
+  const int id = bind::i32(a, 0);
+  if (!g_svc->xr) return;
+  if (glq::active() && !glq::onGLThread()) glq::put(kOpXrLayerDestroy, (uint32_t)id);
+  else g_svc->xr->destroyAuxLayer(id);
+}
+void xrSetLayers(const v8::FunctionCallbackInfo<v8::Value>& a) {  // (Float32Array, count): count x kAuxStride floats
+  if (!g_svc->xr || !a[0]->IsFloat32Array()) return;
+  auto arr = a[0].As<v8::Float32Array>();
+  uint32_t count = bind::u32(a, 1);
+  if (count > (uint32_t)kAuxMax + 1) count = (uint32_t)kAuxMax + 1;
+  if ((size_t)count * kAuxStride > arr->Length()) return;
+  const float* src = (const float*)((const char*)arr->Buffer()->GetBackingStore()->Data() + arr->ByteOffset());
+  if (glq::active() && !glq::onGLThread()) {
+    const uint32_t words = 2 + count * (uint32_t)kAuxStride;
+    const uint32_t pos = glq::reserve(words); uint32_t* d = glq::data() + pos;
+    d[0] = kOpXrLayerOrder; d[1] = count; memcpy(d + 2, src, (size_t)count * kAuxStride * sizeof(float)); glq::commit(pos + words);
+  } else g_svc->xr->setAuxOrder(src, (int)count);
 }
 void xrSetPassthrough(const v8::FunctionCallbackInfo<v8::Value>& a) { if (g_svc->xr) g_svc->xr->scene().setPassthroughVisible(bind::boolean(a, 0, true)); }
 void xrRequestSceneCapture(const v8::FunctionCallbackInfo<v8::Value>& a) { a.GetReturnValue().Set(g_svc->xr && g_svc->xr->scene().requestCapture()); }
@@ -220,6 +258,8 @@ void installXr(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, HostSer
   bind::fn(ctx, xr, "onFrame", xrOnFrame); bind::fn(ctx, xr, "onEvent", xrOnEvent); bind::fn(ctx, xr, "requestRefreshRate", xrRequestRate);
   bind::fn(ctx, xr, "setFoveation", xrSetFoveation); bind::fn(ctx, xr, "vibrate", xrVibrate); bind::fn(ctx, xr, "state", xrState);
   bind::fn(ctx, xr, "caps", xrCaps); bind::fn(ctx, xr, "setPassthrough", xrSetPassthrough); bind::fn(ctx, xr, "requestSceneCapture", xrRequestSceneCapture);
+  bind::fn(ctx, xr, "layerCreate", xrLayerCreate); bind::fn(ctx, xr, "layerAcquire", xrLayerAcquire); bind::fn(ctx, xr, "layerDestroy", xrLayerDestroy); bind::fn(ctx, xr, "setLayers", xrSetLayers);
+  glq::registerOp(kOpXrLayerOrder, opLayerOrder); glq::registerOp(kOpXrLayerDestroy, opLayerDestroy);
   bind::fn(ctx, xr, "sceneRefresh", xrSceneRefresh); bind::fn(ctx, xr, "scenePoses", xrScenePoses); bind::fn(ctx, xr, "sceneEntities", xrSceneEntities);
   bind::fn(ctx, xr, "renderModels", xrRenderModels); bind::fn(ctx, xr, "renderModelPoses", xrRenderModelPoses);
   bind::fn(ctx, xr, "anchorCreate", xrAnchorCreate); bind::fn(ctx, xr, "anchorRelease", xrAnchorRelease); bind::fn(ctx, xr, "anchorPersist", xrAnchorPersist);

@@ -7,7 +7,8 @@
 //
 // What the host adds on top of IWER:
 // - XRWebGLLayer: 4x multisampled, sRGB-correct on the Quest compositor, the host's depth texture (layer-target.js)
-// - XRWebGLBinding: projection layers with the host's depth texture and one view (the Vision Pro)
+// - XRWebGLBinding: projection layers with the host's depth texture and one view (the Vision Pro), and WebXR Layers'
+//   equirect, quad and cylinder layers where the runtime composites them (layers.js)
 // - XRSession.initiateRoomCapture (Meta's room setup, XR_FB_scene_capture)
 // - anchors backed by the runtime's spatial anchors, Quest Browser's persistent anchors and its experimental
 //   `shared` reference space (anchors.js)
@@ -27,6 +28,7 @@ import { SceneSource } from './scene.js'
 import { AnchorBridge, XRSharedReferenceSpace, installAnchors } from './anchors.js'
 import { installRenderModels } from './render-models.js'
 import { HostLayerTarget } from './layer-target.js'
+import { installLayers } from './layers.js'
 
 const BASE_FEATURES = ['viewer', 'local', 'local-floor', 'bounded-floor', 'layers', 'hand-tracking',
   'high-fixed-foveation-level', 'medium-fixed-foveation-level', 'low-fixed-foveation-level']  // Quest Browser: initial fixedFoveation
@@ -65,6 +67,7 @@ export function install(g) {
   let opaque = undefined       // the projection layers' colorTexture: one object per session
   let frameRec = null          // native's frame record (one array, rewritten in place)
   let frameId = 0
+  let inFrame = false          // device.runHostFrame is running (the page's XR callbacks)
   let sceneGen = -1
   let webglLayerSrgb = false   // true while an XRWebGLLayer constructs: its swapchain is asked for sRGB
   let platformEnded = false    // the person left (vision: the immersive space closed): no automatic re-entry
@@ -229,6 +232,15 @@ export function install(g) {
     }
   }
 
+  // Compositor layers beside the projection layer (layers.js), for the kinds this system's runtime composites.
+  const layers = installLayers(g, {
+    nx, wrapTexture, log,
+    releaseTexture(tex) { const gl = typeof g.__hostGL === 'function' ? g.__hostGL() : null; if (gl && typeof gl._release === 'function' && tex && tex._name) gl._release('texture', tex) },
+    frameId: () => frameId, inFrame: () => inFrame,
+  })
+  const exposeLayers = () => { try { layers.extend(XRWebGLBinding, caps()) } catch (e) { log(2, 'xr layers: ' + e) } }
+  exposeLayers()
+
   // the page sees the standard names (the bundler renames classes that shadow an import)
   Object.defineProperty(XRWebGLLayer, 'name', { value: 'XRWebGLLayer' })
   Object.defineProperty(XRWebGLBinding, 'name', { value: 'XRWebGLBinding' })
@@ -292,6 +304,7 @@ export function install(g) {
     if (!supported()) return Promise.reject(new DOMException('No XR device is available', 'NotSupportedError'))
     if (!modeOk(mode)) return Promise.reject(new DOMException('"' + mode + '" sessions are not supported on this device', 'NotSupportedError'))
     if (active !== null || pendingPresent !== null || askingScene) return Promise.reject(new DOMException('An immersive session is already active', 'InvalidStateError'))
+    exposeLayers()
     const allowed = featuresFor(mode)
     const required = (init && init.requiredFeatures) || []
     for (let i = 0; i < required.length; i++) {
@@ -330,6 +343,7 @@ export function install(g) {
       if (active === session) active = null
       swap = null
       opaque = undefined
+      layers.end()
       input.reset()
       if (scene) scene.clear()
       sceneGen = -1
@@ -376,7 +390,10 @@ export function install(g) {
         if (config().clearFrame !== false) { try { opaque._ctx._clearOpaque(opaque, 0) } catch (e) { log(3, 'opaque texture clear: ' + (e && e.stack || e)) } }
       }
     }
-    device.runHostFrame(hostFrame)
+    inFrame = true
+    try { device.runHostFrame(hostFrame) } finally { inFrame = false }
+    // the page's layer order and each layer's pose, as they stand after its callbacks, for this frame's submit
+    if (active === session) layers.sync(session)
     const rs = session.renderState
     if ((rs.depthNear !== depthNear || rs.depthFar !== depthFar) && nx && typeof nx.setDepthRange === 'function') {
       depthNear = rs.depthNear; depthFar = rs.depthFar

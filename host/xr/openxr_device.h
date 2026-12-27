@@ -40,6 +40,13 @@ struct XrFrameInfo {
   uint32_t sceneGeneration = 0;      // bumps when the scene entity list changes (JS refetches it)
 };
 
+// Compositor layers (OpenXrDevice::createAuxLayer). One entry of the frame's layer order is kAuxStride floats:
+// [0] id (0: the projection layer) [1] space (0 base, 1 view) [2] flags (1 blend by the texture's alpha,
+// 2 its alpha is not premultiplied) [3..5] position [6..9] orientation x y z w, then per kind:
+// equirect [10] radius [11] centralHorizontalAngle [12] upperVerticalAngle [13] lowerVerticalAngle;
+// quad [10] width [11] height (metres, whole extents); cylinder [10] radius [11] centralAngle [12] aspectRatio.
+enum : int { kAuxEquirect = 1, kAuxQuad = 2, kAuxCylinder = 3, kAuxStride = 16, kAuxMax = 8 };
+
 // srgbView (host.json xr.srgbSwapchain): an sRGB swapchain with alpha whose images the page draws into through
 // RGBA8 views (GL_OES_texture_view), so the sRGB-encoded bytes it writes are stored as they are and the compositor
 // decodes them once. For runtimes without an RGBA8 swapchain and GL without EXT_sRGB_write_control (SteamVR on the
@@ -109,6 +116,17 @@ class OpenXrDevice {
   void endFrame(const XrFrameInfo& f, bool submit);
   void endFrameGuarded(const XrFrameInfo& f, bool submit);
   void bindGuardFrameDone();
+
+  // Compositor layers beside the projection layer (WebXR Layers: equirect, quad, cylinder). Each has a swapchain of
+  // its own that the page fills by texture upload; the runtime composites it at the display's rate from the last
+  // submitted frame, whatever the page's own frame rate. Everything here runs where the context is current (the GL
+  // thread). A layer's swapchain is destroyed only after two xrEndFrame calls that no longer list it.
+  bool auxSupported(int kind) const;
+  int createAuxLayer(int kind, int width, int height, bool isStatic);  // the layer's id (> 0), 0 on failure
+  uint32_t acquireAuxImage(int id);                                    // the GL texture to fill this frame, 0 on failure
+  void destroyAuxLayer(int id);                                        // deferred (above)
+  void setAuxOrder(const float* words, int count);                     // the frame's layers, back to front: count x kAuxStride
+  void destroyAuxLayers();                                             // all of them, now: nothing may be submitted after
 
   // Spaces and bounds
   bool hasStage() const { return stageSpace_ != XR_NULL_HANDLE; }
@@ -241,6 +259,10 @@ class OpenXrDevice {
   bool extPerf_ = false; PFN_xrPerfSettingsSetPerformanceLevelEXT pfnPerfLevel_ = nullptr; PerfConfig perfCfg_;
   int perfLevel_[2] = {-1, -1}, perfCap_[2] = {XR_PERF_SETTINGS_LEVEL_BOOST_EXT, XR_PERF_SETTINGS_LEVEL_BOOST_EXT};
   bool perfBoost_ = false; int perfWinFrames_ = 0, perfWinMisses_ = 0, perfStable_ = 0, perfMissesStat_ = 0; XrTime perfLastPredicted_ = 0;
+  struct AuxLayer { int id = 0, kind = 0, width = 0, height = 0; bool isStatic = false, acquired = false, released = false, dead = false; int unlisted = 0; XrSwapchain swapchain = XR_NULL_HANDLE; std::vector<uint32_t> images; };
+  std::vector<AuxLayer> aux_; std::vector<float> auxOrder_; int auxNextId_ = 1, auxSubmitted_ = -1;
+  bool extEquirect2_ = false, extCylinder_ = false;
+  AuxLayer* auxById(int id) { for (auto& a : aux_) if (a.id == id) return &a; return nullptr; }
   XrInput input_;
   XrRenderModels renderModels_; bool extRenderModel_ = false, extInteractionModel_ = false;
   XrScene scene_; SceneExtensions sceneExt_; bool blendAlpha_ = false, unpremultiplied_ = false;

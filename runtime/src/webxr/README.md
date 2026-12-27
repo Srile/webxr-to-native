@@ -14,6 +14,7 @@ and every event. Its host contract is `node_modules/iwer/lib/host/types.d.ts` an
 | `input.js` | the native input record → IWER's per-hand `XRHostInputState` (controllers, hands, the vision gaze) |
 | `scene.js` | the native scene list and pose record → `NativePlane` / `NativeMesh` for `getPlanes` / `getMeshes` |
 | `anchors.js` | anchors, persistent anchors and the `shared` reference space over native's spatial anchors: the page-facing methods on IWER's classes, and the bridge that places their spaces every frame |
+| `layers.js` | WebXR Layers' equirect, quad and cylinder layers (`XRWebGLBinding.createEquirectLayer` / `createQuadLayer` / `createCylinderLayer`, `getSubImage`) over native compositor layers |
 | `layer-target.js` | the framebuffer behind an `XRWebGLLayer`, in place of IWER's: 4x multisampled, sRGB-correct, the host's depth texture |
 | `record.js` | the FIXED frame / input / scene / anchor record layouts native writes (`F`, `I`, `S`, `A`) |
 | `math.js` | mat4 helpers over typed arrays (scene poses) |
@@ -93,6 +94,18 @@ Steady frames allocate nothing on the host side; IWER's host path allocates abou
 
 - `XRWebGLBinding` (a subclass of IWER's `XRHostWebGLBinding`): a `'texture'` projection layer gets the host's
   depth texture as `depthStencilTexture` (vision) and, with one view, one sub-image over the whole image.
+- Compositor layers beside the projection layer (`layers.js`; native: `host/xr/openxr_device.cpp` `createAuxLayer`,
+  `XR_KHR_composition_layer_equirect2`, `XrCompositionLayerQuad`, `XR_KHR_composition_layer_cylinder`). The
+  runtime composites such a layer on every display refresh from the last submitted frame, at the head's newest
+  pose, whatever the page's frame rate: a loading picture in an equirect layer stays steady while the page compiles
+  shaders at a frame a second. The factories are on the binding's prototype only for the kinds
+  `__native.xr.caps()` reports (`equirectLayers`, `quadLayers`, `cylinderLayers`). Mono 2D layers filled by texture
+  upload through `getSubImage(layer, frame).colorTexture`; the swapchain is sRGB (the page's sRGB bytes are stored
+  as they are). `isStatic` is one image drawn once; `space` and `transform` are re-read every frame (a move costs
+  no upload); `blendTextureSourceAlpha` defaults to false (opaque). The order of `renderState.layers` is the
+  compositor's, back to front. `destroy()` frees the native swapchain only after two submitted frames that no
+  longer list it. Not implemented: stereo layouts, texture arrays, mips, depth, media and cube layers, the `redraw`
+  event.
 - `XRSession.prototype.initiateRoomCapture` (Meta's room setup) → `__native.xr.requestSceneCapture()`, resolved
   by the `'scenecapture'` event.
 - Anchors (`anchors.js`; host/xr/xr_anchors.h). IWER has `XRAnchor` and the session's anchor sets but emulates
