@@ -196,9 +196,11 @@ export function installFetch(g) {
   const remote = (Array.isArray(n.config?.web?.remote) ? n.config.web.remote : []).filter((p) => typeof p === 'string' && p.startsWith('/'))
   const packed = (url, origin) => !remote.length || !remote.some((p) => url.slice(origin.length).startsWith(p))
   g.fetch = function fetch(input, init = {}) {
-    const req = input instanceof Request && !init.body ? input : new Request(input, init)
+    const req = input instanceof Request && (!init || Object.keys(init).length === 0) ? input : new Request(input, init)
     return new Promise((resolve, reject) => {
-      if (req.signal?.aborted) return reject(abortError())
+      const signal = req.signal
+      const abortReason = () => signal?.reason !== undefined ? signal.reason : abortError()
+      if (signal?.aborted) return reject(abortReason())
       const url = req.url
       if (url.startsWith('blob:')) { const obj = lookupObjectURL(url); if (!obj) return reject(new TypeError(`Failed to fetch: ${url}`)); return resolve(new Response(obj, { status: 200, url, headers: { 'content-type': obj.type || 'application/octet-stream', 'content-length': String(obj.size) } })) }
       if (url.startsWith('data:')) { try { const m = /^data:([^,]*?)(;base64)?,(.*)$/s.exec(url); const type = m[1] || 'text/plain;charset=US-ASCII'; const raw = m[2] ? Uint8Array.from(atob(m[3]), c => c.charCodeAt(0)) : encodeUtf8(decodeURIComponent(m[3])); return resolve(new Response(raw, { status: 200, url, headers: { 'content-type': type } })) } catch (e) { return reject(new TypeError(`Failed to fetch data URL`)) } }
@@ -214,14 +216,24 @@ export function installFetch(g) {
         if (req.method !== 'HEAD') r._body = new Uint8Array(bytes)
         return resolve(r)
       }
+      let settled = false
+      const cleanup = () => { if (typeof signal?.removeEventListener === 'function') signal.removeEventListener('abort', onAbort) }
+      const onAbort = () => { if (settled) return; settled = true; cleanup(); reject(abortReason()) }
+      const finishResolve = (v) => { if (settled) return; settled = true; cleanup(); resolve(v) }
+      const finishReject = (e) => { if (settled) return; settled = true; cleanup(); reject(e) }
+      if (typeof signal?.addEventListener === 'function') signal.addEventListener('abort', onAbort, { once: true })
       const headers = [...req.headers.entries()]
       // finalUrl: the URL that answered once the host followed any redirects (each hop checked against network.allow).
-      const send = (body) => n.net.fetch(req.method, url, headers, body, (status, statusText, hdrs, bodyBuf, error, finalUrl) => {
-        if (error) { n.log(2, `fetch failed ${url}: ${error}`); return reject(new TypeError(`Failed to fetch: ${error}`)) }
-        const at = finalUrl || url
-        const r = new Response(status === 204 || status === 304 || req.method === 'HEAD' ? null : bodyBuf, { status, statusText, headers: hdrs, url: at }); r.type = originOf(at) === origin ? 'basic' : 'cors'; r.redirected = at !== url; resolve(r)
-      })
-      if (req._body || req._stream) req._bytes().then(b => send(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength)), reject); else send(null)
+      const send = (body) => {
+        if (settled) return
+        n.net.fetch(req.method, url, headers, body, (status, statusText, hdrs, bodyBuf, error, finalUrl) => {
+          if (settled) return
+          if (error) { n.log(2, `fetch failed ${url}: ${error}`); return finishReject(new TypeError(`Failed to fetch: ${error}`)) }
+          const at = finalUrl || url
+          const r = new Response(status === 204 || status === 304 || req.method === 'HEAD' ? null : bodyBuf, { status, statusText, headers: hdrs, url: at }); r.type = originOf(at) === origin ? 'basic' : 'cors'; r.redirected = at !== url; finishResolve(r)
+        })
+      }
+      if (req._body || req._stream) req._bytes().then(b => send(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength)), finishReject); else send(null)
     })
   }
   const abortError = () => { const e = new Error('The operation was aborted.'); e.name = 'AbortError'; return e }

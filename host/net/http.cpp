@@ -1,4 +1,5 @@
 #include "net/http.h"
+#include "net/http_body.h"
 #include "core/log.h"
 namespace host {
 
@@ -30,6 +31,24 @@ std::string utf8(JNIEnv* env, jstring s) {
   env->DeleteLocalRef(s); return out;
 }
 bool failed(JNIEnv* env) { if (!env->ExceptionCheck()) return false; env->ExceptionClear(); return true; }
+std::string jniExceptionString(JNIEnv* env, const char* fallback) {
+  jthrowable ex = env->ExceptionOccurred();
+  env->ExceptionClear();
+  if (!ex) return fallback;
+  std::string msg;
+  jclass cls = env->GetObjectClass(ex);
+  if (cls) {
+    jmethodID toStr = env->GetMethodID(cls, "toString", "()Ljava/lang/String;");
+    if (toStr) {
+      jstring s = (jstring)env->CallObjectMethod(ex, toStr);
+      if (env->ExceptionCheck()) env->ExceptionClear();
+      else if (s) msg = utf8(env, s);
+    }
+    env->DeleteLocalRef(cls);
+  }
+  env->DeleteLocalRef(ex);
+  return msg.empty() ? fallback : msg;
+}
 
 // One request on one URL, redirects not followed: the response, and in `next` the absolute Location of a 3xx
 // (resolved against `url` by java.net.URL), which the caller follows or not.
@@ -98,15 +117,29 @@ HttpResponse once(JNIEnv* env, const std::atomic<bool>& stop, const std::string&
   }
   {
     jobject is = env->CallObjectMethod(conn, env->GetMethodID(HUC, out.status >= 400 ? "getErrorStream" : "getInputStream", "()Ljava/io/InputStream;"));
-    if (failed(env)) is = nullptr;
+    if (env->ExceptionCheck()) {
+      out.error = jniExceptionString(env, "stream open failed");
+      out.body.clear();
+      out.status = 0;
+      goto done;
+    }
     if (is) {
       jclass IS = env->FindClass("java/io/InputStream"); jmethodID rd = env->GetMethodID(IS, "read", "([B)I"); jbyteArray buf = env->NewByteArray(65536);
-      for (;;) {
-        if (stop.load()) { out.error = "cancelled"; break; }
-        jint n = env->CallIntMethod(is, rd, buf); if (failed(env)) { out.error = "read failed"; break; } if (n <= 0) break;
-        size_t at = out.body.size(); out.body.resize(at + n); env->GetByteArrayRegion(buf, 0, n, (jbyte*)out.body.data() + at);
-      }
+      http_body::readAll(method, out, [&](std::string& dst, std::string& err) -> int {
+        if (stop.load()) { err = "cancelled"; return -2; }
+        jint n = env->CallIntMethod(is, rd, buf);
+        if (env->ExceptionCheck()) { err = jniExceptionString(env, "body read failed"); return -2; }
+        if (n < 0) return -1;
+        if (n == 0) return 0;
+        size_t at = dst.size();
+        dst.resize(at + (size_t)n);
+        env->GetByteArrayRegion(buf, 0, n, (jbyte*)dst.data() + at);
+        if (env->ExceptionCheck()) { err = jniExceptionString(env, "body copy failed"); return -2; }
+        return (int)n;
+      });
       env->CallVoidMethod(is, env->GetMethodID(IS, "close", "()V")); failed(env);
+    } else if (out.status < 400) {
+      http_body::readAll(method, out, [](std::string&, std::string&) { return -1; });
     }
   }
 done:
