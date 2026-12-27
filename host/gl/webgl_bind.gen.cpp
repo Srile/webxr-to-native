@@ -3050,7 +3050,7 @@ uint32_t execQueued(const uint32_t* c) {
     case 82: glCopyTexSubImage2D(c[1], (GLint)c[2], (GLint)c[3], (GLint)c[4], (GLint)c[5], (GLint)c[6], (GLint)c[7], (GLint)c[8]); return 9;  // copyTexSubImage2D
     case 83: glCullFace(c[1]); return 2;  // cullFace
     case 84: { GLuint name = c[1]; glDeleteBuffers(1, &name); return 2; }  // deleteBuffer
-    case 85: { GLuint name = c[1]; glDeleteFramebuffers(1, &name); return 2; }  // deleteFramebuffer
+    case 85: { wgl::dropXrFramebuffer(c[1]); GLuint name = c[1]; glDeleteFramebuffers(1, &name); return 2; }  // deleteFramebuffer
     case 86: glDeleteProgram(c[1]); return 2;  // deleteProgram
     case 87: { GLuint name = c[1]; glDeleteRenderbuffers(1, &name); return 2; }  // deleteRenderbuffer
     case 88: glDeleteShader(c[1]); return 2;  // deleteShader
@@ -3066,7 +3066,7 @@ uint32_t execQueued(const uint32_t* c) {
     case 98: glEnable(c[1]); return 2;  // enable
     case 99: glEnableVertexAttribArray(c[1]); return 2;  // enableVertexAttribArray
     case 100: glFlush(); return 1;  // flush
-    case 101: glFramebufferRenderbuffer(c[1], c[2], c[3], c[4]); return 5;  // framebufferRenderbuffer
+    case 101: if (c[4]) wgl::dropXrAttach(c[1], c[2]); glFramebufferRenderbuffer(c[1], c[2], c[3], c[4]); return 5;  // framebufferRenderbuffer
     case 102: glFramebufferTexture2D(c[1], c[2], c[3], wgl::xrTex(c[4], c[1], c[2], 0, (GLint)(c[3]), (GLint)((GLint)c[5])), (GLint)c[5]); return 6;  // framebufferTexture2D
     case 103: glFrontFace(c[1]); return 2;  // frontFace
     case 104: glGenerateMipmap(c[1]); return 2;  // generateMipmap

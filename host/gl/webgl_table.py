@@ -803,6 +803,11 @@ XR_ATTACH = {
 }
 
 
+# Queued calls that take the pipelined swapchain image off a framebuffer some other way: a renderbuffer put on its
+# point, the framebuffer deleted. Run ahead of the call in the queue decoder (wgl::dropXr*, webgl_bind.h).
+XR_BEFORE = {'framebufferRenderbuffer': 'if (c[4]) wgl::dropXrAttach(c[1], c[2]); ', 'deleteFramebuffer': 'wgl::dropXrFramebuffer(c[1]); '}
+
+
 def xr_wrap(js, vals):
     """vals with the texture argument of an attaching call wrapped in wgl::xrTex."""
     if js not in XR_ATTACH: return vals
@@ -824,14 +829,14 @@ def emit_queue_decoder():
         argl = parse_args(args)
         vals = xr_wrap(js, [dec_expr(k, o, i + 1) for i, (k, o) in enumerate(argl)])
         n = len(argl)
-        pre = '++wgl::drawCalls; ' if js in DRAWS else ''
+        pre = XR_BEFORE.get(js, '') + ('++wgl::drawCalls; ' if js in DRAWS else '')
         post = (' ' + AFTER[js]) if js in AFTER else ''
         if q == 'plain':
             w('    case %d: %s%s(%s);%s return %d;  // %s' % (ops[js], pre, CALL_AS.get(js, gl), ', '.join(vals), post, 1 + n, js))
         elif q == 'ext':
             w('    case %d: %swgl::ext.%s(%s);%s return %d;  // %s' % (ops[js], pre, gl[4:], ', '.join(vals), post, 1 + n, js))
         elif q == 'del':
-            w('    case %d: { GLuint name = c[1]; %s(1, &name); return 2; }  // %s' % (ops[js], gl[4:], js))
+            w('    case %d: { %sGLuint name = c[1]; %s(1, &name); return 2; }  // %s' % (ops[js], pre, gl[4:], js))
         elif q == 'uv':
             _, fn, et, cnt = gl.split(':')
             w('    case %d: %s((GLint)c[1], (GLsizei)c[2], (const %s*)(c + 3)); return 3 + c[2] * %s;  // %s' % (ops[js], fn, GLES_ET[et], cnt, js))

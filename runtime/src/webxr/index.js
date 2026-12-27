@@ -382,6 +382,7 @@ export function install(g) {
         if (hostPerf !== null) { hostPerf.available = false; hostPerf.appGpuTimeMs = -1; hostPerf.appCpuTimeMs = -1; hostPerf.gpuUtilPct = -1; hostPerf.scale = 1; hostPerf.renderW = 0; hostPerf.renderH = 0 }
       }
       swap = null
+      if (opaque !== undefined && opaque._ctx && opaque._ctx._xrTex === opaque) opaque._ctx._xrTex = null  // and its attachment records
       opaque = undefined
       layers.end()
       input.reset()
