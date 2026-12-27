@@ -318,8 +318,37 @@ export class WebGL2RenderingContext {
   // Each XR frame starts with the bindings the page left: the host unbinds for the submit and binds them again as
   // soon as it returns (app/host.cpp submitKeepingPageFb), so the recorded FB stays true and nothing is reset here.
   __hostXrFrameStart() {}
+  // The page puts something else (or nothing) where the XR swapchain image is attached, on the bound framebuffer.
+  // The record goes (otherwise the image would be re-attached there on the next frame). Answers true for a detach
+  // (texture null): that call must NOT reach GL. Quest 3's Adreno driver (V@0837), with fixed foveation on, reads
+  // the colour attachment of a framebuffer it has drawn into when the next fence sync flushes (the runtime creates
+  // one in xrEndFrame) and crashes (SIGSEGV) on a missing attachment. Keeping the last image attached instead is
+  // harmless and replaced by whatever the page attaches next.
+  _leaveOpaque(target, attachment, texture) {
+    const x = this._xrTex
+    if (!x || texture === x || this._reattaching || x._attachments.length === 0) return false
+    const list = x._attachments, fbo = this._boundFb(target)
+    let had = false
+    for (let i = list.length - 1; i >= 0; i--) if (list[i].fbo === fbo && list[i].attachment === attachment) { list.splice(i, 1); had = true }
+    return had && !texture
+  }
+  // A framebuffer holding the XR swapchain image is deleted: flush what was drawn into it first (the same driver
+  // hazard: no pending work for it may outlive the framebuffer), and drop its records (a freed name may be reused).
+  deleteFramebuffer(framebuffer) {
+    this._ensureCurrent()
+    if (!framebuffer || framebuffer._name === 0) return
+    const x = this._xrTex
+    if (x && x._attachments.length) {
+      const list = x._attachments, fbo = framebuffer._name
+      let had = false
+      for (let i = list.length - 1; i >= 0; i--) if (list[i].fbo === fbo) { list.splice(i, 1); had = true }
+      if (had) N.flush()
+    }
+    N.deleteFramebuffer(framebuffer._name); this._release('framebuffer', framebuffer)
+  }
   _noteAttach(texture, rec) {
     if (!texture || !texture._opaque || this._reattaching) return
+    this._xrTex = texture
     rec.fbo = this._boundFb(rec.target)
     const list = texture._attachments
     for (let i = 0; i < list.length; i++) if (list[i].fbo === rec.fbo && list[i].attachment === rec.attachment) { list[i] = rec; return }
@@ -367,11 +396,13 @@ export class WebGL2RenderingContext {
   }
   framebufferTexture2D(target, attachment, textarget, texture, level) {
     this._ensureCurrent()
+    if (this._leaveOpaque(target, attachment, texture)) return
     N.framebufferTexture2D(target, attachment, textarget, texture ? texture._name : 0, level)
     this._noteAttach(texture, { kind: '2d', target, attachment, textarget, level, fbo: 0 })
   }
   framebufferTextureLayer(target, attachment, texture, level, layer) {
     this._ensureCurrent()
+    if (this._leaveOpaque(target, attachment, texture)) return
     N.framebufferTextureLayer(target, attachment, texture ? texture._name : 0, level, layer)
     this._noteAttach(texture, { kind: 'layer', target, attachment, level, layer, fbo: 0 })
   }

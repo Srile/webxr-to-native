@@ -106,6 +106,7 @@ export function buildExtensionTable(ctx) {
   add('WEBGL_multisampled_render_to_texture', () => has('GL_EXT_multisampled_render_to_texture') && typeof N.renderbufferStorageMultisampleEXT === 'function', () => withConsts({
     renderbufferStorageMultisampleEXT(target, samples, internalformat, width, height) { N.renderbufferStorageMultisampleEXT(target, samples, internalformat, width, height) },
     framebufferTexture2DMultisampleEXT(target, attachment, textarget, texture, level, samples) {
+      if (ctx._leaveOpaque(target, attachment, texture)) return  // a detach of the XR image stays out of GL (context.js)
       N.framebufferTexture2DMultisampleEXT(target, attachment, textarget, texture ? texture._name : 0, level, samples)
       ctx._noteAttach(texture, { kind: 'ms2d', target, attachment, textarget, level, samples, fbo: 0 })
     },
@@ -121,12 +122,14 @@ export function buildExtensionTable(ctx) {
     if (multiview) return multiview
     multiview = withConsts({
       framebufferTextureMultiviewOVR(target, attachment, texture, level, baseViewIndex, numViews) {
+        if (ctx._leaveOpaque(target, attachment, texture)) return  // a detach of the XR image stays out of GL (context.js)
         N.framebufferTextureMultiviewOVR(target, attachment, texture ? texture._name : 0, level, baseViewIndex, numViews)
         ctx._noteAttach(texture, { kind: 'mv', target, attachment, level, base: baseViewIndex, n: numViews, fbo: 0 })
       },
     }, EXT.OVR_multiview2)
     if (has('GL_OVR_multiview_multisampled_render_to_texture') && typeof N.framebufferTextureMultisampleMultiviewOVR === 'function') {
       multiview.framebufferTextureMultisampleMultiviewOVR = function (target, attachment, texture, level, samples, baseViewIndex, numViews) {
+        if (ctx._leaveOpaque(target, attachment, texture)) return  // a detach of the XR image stays out of GL (context.js)
         N.framebufferTextureMultisampleMultiviewOVR(target, attachment, texture ? texture._name : 0, level, samples, baseViewIndex, numViews)
         ctx._noteAttach(texture, { kind: 'mvms', target, attachment, level, samples, base: baseViewIndex, n: numViews, fbo: 0 })
       }
