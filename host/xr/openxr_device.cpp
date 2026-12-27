@@ -22,6 +22,9 @@ static constexpr int kBindGuardFrames = 16;
 static const char* kTimespecExt = "XR_KHR_convert_timespec_time";
 typedef XrResult(XRAPI_PTR* PfnTimeToTimespec)(XrInstance, XrTime, struct timespec*);
 
+// core/xr_swapchain_guard.h spells the two result codes out (its test builds without OpenXR).
+static_assert((int)XR_SUCCESS == kXrSuccess && (int)XR_TIMEOUT_EXPIRED == kXrTimeoutExpired, "xr_swapchain_guard.h: OpenXR result codes");
+
 const char* xrResultName(XrInstance inst, XrResult r) {
   static char buf[XR_MAX_RESULT_STRING_SIZE];
   if (inst && XR_SUCCEEDED(xrResultToString(inst, r, buf))) return buf;

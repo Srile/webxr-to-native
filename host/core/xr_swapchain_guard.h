@@ -20,6 +20,9 @@
 //    XR_NULL_HANDLE or an unacquired new swapchain. Projection submission also requires >= 2 located
 //    views so zero-quaternion poses are never submitted.
 //
+// This header takes no OpenXR types so its test builds without a runtime; xr/openxr_device.cpp and the test
+// assert the two result codes it spells out against <openxr/openxr.h>.
+//
 // 4. Unacquired-frame dispatch guard (shouldDispatchXrFrame):
 //    When shouldRender is true and a projection swapchain exists, yet acquire() failed or timed out
 //    (colorTexture == 0), skip JS/GL rendering for that frame and still close xrBeginFrame with a
@@ -34,8 +37,9 @@ namespace host {
 constexpr int64_t kSwapchainWaitNs = 2000000000LL;
 
 // OpenXR XR_SUCCESS is 0; XR_TIMEOUT_EXPIRED is +1 (which XR_SUCCEEDED treats as true).
+constexpr int kXrSuccess = 0;
 constexpr int kXrTimeoutExpired = 1;
-inline bool swapchainWaitReady(int xrResult) { return xrResult == 0; }
+inline bool swapchainWaitReady(int xrResult) { return xrResult == kXrSuccess; }
 
 // Guard OpenXrDevice::endFrame against a swapchain destroyed OR recreated mid-frame.
 // When frameSwapchainSerial / currentSwapchainSerial are provided, also require the acquired image

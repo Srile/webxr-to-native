@@ -1,18 +1,23 @@
 // Unit tests for OpenXR swapchain timeout, state-machine, and endFrame/dispatch safety guards
 // (host/core/xr_swapchain_guard.h).
 #include "core/xr_swapchain_guard.h"
+#include <openxr/openxr.h>
 #include <cassert>
 #include <cstdio>
 
+// The header spells OpenXR's two result codes out; they are checked here against the real ones.
+static_assert((int)XR_SUCCESS == host::kXrSuccess && (int)XR_TIMEOUT_EXPIRED == host::kXrTimeoutExpired, "OpenXR result codes");
+
 int main() {
-  // 1. Bounded swapchain wait timeout & strict XR_SUCCESS check (XR_TIMEOUT_EXPIRED == +1 must NOT count as ready).
+  // 1. Bounded swapchain wait timeout & strict XR_SUCCESS check (XR_TIMEOUT_EXPIRED must NOT count as ready).
   {
     assert(host::kSwapchainWaitNs > 0 && host::kSwapchainWaitNs <= 5000000000LL);
-    assert(host::swapchainWaitReady(0));    // XR_SUCCESS
-    assert(!host::swapchainWaitReady(1));   // XR_TIMEOUT_EXPIRED (XR_SUCCEEDED is true, must be rejected!)
-    assert(!host::swapchainWaitReady(2));   // XR_SESSION_LOSS_PENDING (positive non-zero)
-    assert(!host::swapchainWaitReady(-1));  // XR_ERROR_VALIDATION_FAILURE
-    assert(!host::swapchainWaitReady(-12)); // XR_ERROR_CALL_ORDER_INVALID
+    assert(XR_SUCCEEDED(XR_TIMEOUT_EXPIRED));  // why XR_SUCCEEDED is not the test for a waited image
+    assert(host::swapchainWaitReady((int)XR_SUCCESS));
+    assert(!host::swapchainWaitReady((int)XR_TIMEOUT_EXPIRED));
+    assert(!host::swapchainWaitReady((int)XR_SESSION_LOSS_PENDING));  // a success code as well, and no image
+    assert(!host::swapchainWaitReady((int)XR_ERROR_VALIDATION_FAILURE));
+    assert(!host::swapchainWaitReady((int)XR_ERROR_CALL_ORDER_INVALID));
   }
 
   // 2. End-frame swapchain null, serial, view-count, and frame-dispatch guards.
@@ -52,7 +57,7 @@ int main() {
     auto r1 = host::swapchainAcquireAndWait(
         st, 3, outIdx,
         [&](uint32_t& idx) { ++acquireCalls; idx = 2; return 0; },
-        [&]() { ++waitCalls; return host::kXrTimeoutExpired; },
+        [&]() { ++waitCalls; return (int)XR_TIMEOUT_EXPIRED; },
         [&]() { ++releaseCalls; }, &waitRes);
     assert(r1 == host::SwapchainAcquireStatus::kTimeout);
     assert(waitRes == host::kXrTimeoutExpired);
@@ -63,7 +68,7 @@ int main() {
     auto r2 = host::swapchainAcquireAndWait(
         st, 3, outIdx,
         [&](uint32_t& idx) { ++acquireCalls; idx = 0; return 0; },
-        [&]() { ++waitCalls; return 0; },
+        [&]() { ++waitCalls; return (int)XR_SUCCESS; },
         [&]() { ++releaseCalls; }, &waitRes);
     assert(r2 == host::SwapchainAcquireStatus::kReady);
     assert(outIdx == 2 && !st.pending);
@@ -73,16 +78,16 @@ int main() {
     auto r3 = host::swapchainAcquireAndWait(
         st, 3, outIdx,
         [&](uint32_t& idx) { ++acquireCalls; idx = 1; return 0; },
-        [&]() { ++waitCalls; return -12; },
+        [&]() { ++waitCalls; return (int)XR_ERROR_RUNTIME_FAILURE; },
         [&]() { ++releaseCalls; }, &waitRes);
     assert(r3 == host::SwapchainAcquireStatus::kWaitError);
-    assert(waitRes == -12 && !st.pending && releaseCalls == 0);
+    assert(waitRes == (int)XR_ERROR_RUNTIME_FAILURE && !st.pending && releaseCalls == 0);
 
     // Frame 4: wait succeeds with out-of-range index -> waited, so release IS valid and called.
     auto r4 = host::swapchainAcquireAndWait(
         st, 3, outIdx,
         [&](uint32_t& idx) { ++acquireCalls; idx = 9; return 0; },
-        [&]() { ++waitCalls; return 0; },
+        [&]() { ++waitCalls; return (int)XR_SUCCESS; },
         [&]() { ++releaseCalls; }, &waitRes);
     assert(r4 == host::SwapchainAcquireStatus::kInvalidIndex);
     assert(!st.pending && releaseCalls == 1);
@@ -90,8 +95,8 @@ int main() {
     // Frame 5: acquire failure does not call wait or release.
     auto r5 = host::swapchainAcquireAndWait(
         st, 3, outIdx,
-        [&](uint32_t&) { ++acquireCalls; return -12; },
-        [&]() { ++waitCalls; return 0; },
+        [&](uint32_t&) { ++acquireCalls; return (int)XR_ERROR_CALL_ORDER_INVALID; },  // every image already acquired
+        [&]() { ++waitCalls; return (int)XR_SUCCESS; },
         [&]() { ++releaseCalls; }, &waitRes);
     assert(r5 == host::SwapchainAcquireStatus::kAcquireFailed);
     assert(waitCalls == 4 && releaseCalls == 1 && !st.pending);
