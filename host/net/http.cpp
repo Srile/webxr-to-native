@@ -118,6 +118,9 @@ HttpResponse once(JNIEnv* env, const std::atomic<bool>& stop, const std::string&
       if (!next.empty()) goto done;  // followed by the caller: the redirect's own body is not read
     }
   }
+  // No body follows a 204 or a 304, and none is read: for a 304 that carries the Content-Length of the entity it stands
+  // for (which it may), HttpURLConnection would wait for those bytes until the read timeout and the fetch would fail.
+  if (out.status == 204 || out.status == 304) goto done;
   {
     jobject is = env->CallObjectMethod(conn, env->GetMethodID(HUC, out.status >= 400 ? "getErrorStream" : "getInputStream", "()Ljava/io/InputStream;"));
     if (failedAt(env, "stream open failed", url)) {
