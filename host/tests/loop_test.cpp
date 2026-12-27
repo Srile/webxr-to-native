@@ -90,5 +90,14 @@ int main() {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
     loop.runOnce(&stop); assert(ran == 1);
   }
+  {  // runOnce(nullptr, budgetMs): defers remaining tasks in FIFO order when the budget expires
+    host::Loop loop; std::vector<int> order;
+    loop.post([&] { order.push_back(1); std::this_thread::sleep_for(std::chrono::milliseconds(5)); loop.post([&] { order.push_back(3); }); });
+    loop.post([&] { order.push_back(2); });
+    const double d = loop.runOnce(nullptr, 2.0);
+    assert(d == 0.0 && order.size() == 1 && order[0] == 1);
+    loop.runOnce();
+    assert((order == std::vector<int>{1, 2, 3}));
+  }
   puts("loop_test ok"); return 0;
 }

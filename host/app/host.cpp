@@ -675,9 +675,16 @@ bool Host::tick() {
   if (!phone_ && jsUp_) updateVisibility();
   if (xrRendering) xrTick();
   else flatTick();
-  if (jsUp_) { engine_.pump(); audioTick(svc_); platformTick(svc_); store_.tick(loop_.now()); }
-  double next = loop_.runOnce();
-  if (jsUp_) engine_.pump();
+  // Cap per-frame V8 foreground task pumping during live XR presentation so incremental marking jobs
+  // spread across frames instead of draining hundreds of steps in one frame; keep flat mode unlimited.
+  const double pumpBudgetMs = (xrRendering && gcCfg_.enabled) ? gcCfg_.pumpBudgetMs : 0.0;
+  double pumpUsedMs = 0.0;
+  if (jsUp_) { pumpUsedMs = engine_.pump(pumpBudgetMs); audioTick(svc_); platformTick(svc_); store_.tick(loop_.now()); }
+  // Cap per-frame task/timer drain during live XR presentation so bursts of callbacks never pile up
+  // into multi-frame stalls; keep flat mode unlimited for fast cold start.
+  const double taskBudgetMs = xrRendering ? 4.0 : 0.0;
+  double next = loop_.runOnce(nullptr, taskBudgetMs);
+  if (jsUp_) engine_.pump(remainingPumpBudget(pumpBudgetMs, pumpUsedMs));
   // The rest of this frame's slack (until the predicted next xrWaitFrame wake, minus a margin) goes to V8's idle GC.
   if (jsUp_) {
     if (xrRendering) gc_.idleUntil(xr_.lastWakeMs() + xr_.framePeriodMs());

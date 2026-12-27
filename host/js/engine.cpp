@@ -115,7 +115,7 @@ bool Engine::initPlatform(std::string snapshot, const std::string& flags) {
   v8::V8::SetFlagsFromString("--turbo-fast-api-calls");
   if (!flags.empty()) { v8::V8::SetFlagsFromString(flags.c_str(), flags.size()); HOST_LOGI("V8 flags: %s", flags.c_str()); }
   // Idle tasks on: the host hands V8 the slack after each frame submit (v8::platform::RunIdleTasks, js/gc.cpp).
-  platform_ = v8::platform::NewDefaultPlatform(2, v8::platform::IdleTaskSupport::kEnabled);
+  platform_ = v8::platform::NewDefaultPlatform(4, v8::platform::IdleTaskSupport::kEnabled);
   v8::V8::InitializePlatform(platform_.get());
   if (!v8::V8::Initialize()) { HOST_LOGE("V8::Initialize failed"); return false; }
   HOST_LOGI("V8 %s", v8::V8::GetVersion());
@@ -238,10 +238,21 @@ bool Engine::saveCodeCacheStep(size_t& bytes) {
   return true;
 }
 
-void Engine::pump() {
+double Engine::pump(double budgetMs) {
   v8::Isolate::Scope is(isolate_); v8::HandleScope hs(isolate_);
   isolate_->PerformMicrotaskCheckpoint();
-  while (v8::platform::PumpMessageLoop(platform_.get(), isolate_, v8::platform::MessageLoopBehavior::kDoNotWait)) {}
+  if (budgetMs < 0.0) return 0.0;
+  if (budgetMs == 0.0) {
+    while (v8::platform::PumpMessageLoop(platform_.get(), isolate_, v8::platform::MessageLoopBehavior::kDoNotWait)) {}
+    return 0.0;
+  }
+  const double t0 = GcScheduler::steadyMs();
+  double elapsed = 0.0;
+  while (v8::platform::PumpMessageLoop(platform_.get(), isolate_, v8::platform::MessageLoopBehavior::kDoNotWait)) {
+    elapsed = GcScheduler::steadyMs() - t0;
+    if (elapsed >= budgetMs) break;
+  }
+  return elapsed;
 }
 
 }  // namespace host

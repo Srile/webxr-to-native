@@ -25,7 +25,8 @@ class Loop {
   void clearTimer(uint32_t id);
   // Runs every due task and timer once. Returns ms until the next timer (or -1 if none). With `stop`: once it is set,
   // the rest of this pass is dropped unrun (a worker that terminate() or close() ends finishes no more of its turn).
-  double runOnce(const std::atomic<bool>* stop = nullptr);
+  // With `budgetMs > 0`: stops draining once the budget expires and returns 0.0 so deferred tasks/timers run next pass.
+  double runOnce(const std::atomic<bool>* stop = nullptr, double budgetMs = 0.0);
   // ms until the nearest timer fires, -1 if none.
   double nextDeadline() const;
   bool hasPendingTasks();

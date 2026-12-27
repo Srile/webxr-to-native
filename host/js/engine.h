@@ -63,7 +63,7 @@ class Engine {
   Rejections& rejections() { return rejections_; }
   // Run f inside isolate/handle/context scopes with a TryCatch; reports exceptions.
   bool run(const std::function<void(v8::Isolate*, v8::Local<v8::Context>)>& f);
-  void pump();                   // microtask checkpoint + platform message loop
+  double pump(double budgetMs = 0.0);  // microtask checkpoint + platform message loop (0 = unlimited, <0 = microtasks only)
   void reportException(v8::TryCatch& tc);
   static std::string toStdString(v8::Isolate* iso, v8::Local<v8::Value> v);
 

@@ -15,19 +15,19 @@ GcConfig GcConfig::fromJson(const Json& gc) {
   GcConfig c;
   c.enabled = gc.bo("enabled", c.enabled);
   c.semiSpaceMB = std::max(1, std::min(64, (int)gc.n("semiSpaceMB", c.semiSpaceMB)));
+  c.initialOldMB = std::max(0, std::min(1024, (int)gc.n("initialOldMB", c.initialOldMB)));
   c.minorFraction = gc.n("minorAfterSubmit", c.minorFraction);
   c.idle = gc.bo("idle", c.idle);
   c.idleMarginMs = std::max(0.0, gc.n("idleMarginMs", c.idleMarginMs));
+  c.memoryReducer = gc.bo("memoryReducer", c.memoryReducer);
+  c.pumpBudgetMs = std::max(0.0, gc.n("pumpBudgetMs", c.pumpBudgetMs));
   c.flags = gc.s("flags", "");
   return c;
 }
 
 std::string GcScheduler::v8Flags(const GcConfig& c) {
-  std::string f;
   // RequestGarbageCollectionForTesting CHECKs FLAG_expose_gc; the private name keeps `gc` off the page's global.
-  if (c.enabled && c.minorFraction >= 0) { f += "--expose-gc --expose-gc-as="; f += kGcGlobal; }
-  if (!c.flags.empty()) { if (!f.empty()) f += ' '; f += c.flags; }
-  return f;
+  return buildV8GcFlags(c, kGcGlobal);
 }
 
 void GcScheduler::constrain(const GcConfig& c, v8::ResourceConstraints& rc) {
@@ -37,6 +37,9 @@ void GcScheduler::constrain(const GcConfig& c, v8::ResourceConstraints& rc) {
   const size_t young = (size_t)c.semiSpaceMB * 3 * 1024 * 1024;
   rc.set_max_young_generation_size_in_bytes(young);
   rc.set_initial_young_generation_size_in_bytes(young);
+  if (c.initialOldMB > 0) {
+    rc.set_initial_old_generation_size_in_bytes((size_t)c.initialOldMB * 1024 * 1024);
+  }
 }
 
 double GcScheduler::steadyMs() {
@@ -51,9 +54,9 @@ void GcScheduler::attach(v8::Isolate* iso, const GcConfig& c) {
   iso->AddGCPrologueCallback(&GcScheduler::prologue, this, v8::kGCTypeAll);
   iso->AddGCEpilogueCallback(&GcScheduler::epilogue, this, v8::kGCTypeAll);
   v8::HeapSpaceStatistics s; size_t cap = 0; if (newSpaceIndex_ >= 0 && iso->GetHeapSpaceStatistics(&s, newSpaceIndex_)) cap = s.space_used_size() + s.space_available_size();
-  HOST_LOGI("gc: %s, semi-space %d MB (new space %.1f MB), scavenge after submit %s%.2f, idle %s (margin %.1f ms)%s%s",
-            c.enabled ? "post-submit" : "V8 defaults", c.semiSpaceMB, cap / 1048576.0, canForce_ ? "above " : "off ", canForce_ ? c.minorFraction : 0.0,
-            c.idle ? "on" : "off", c.idleMarginMs, c.flags.empty() ? "" : ", flags ", c.flags.c_str());
+  HOST_LOGI("gc: %s, semi-space %d MB (new space %.1f MB), initial-old %d MB, scavenge after submit %s%.2f, idle %s (margin %.1f ms), memory-reducer %s, pump-budget %.1f ms%s%s",
+            c.enabled ? "post-submit" : "V8 defaults", c.semiSpaceMB, cap / 1048576.0, c.initialOldMB, canForce_ ? "above " : "off ", canForce_ ? c.minorFraction : 0.0,
+            c.idle ? "on" : "off", c.idleMarginMs, c.memoryReducer ? "on" : "off", c.pumpBudgetMs, c.flags.empty() ? "" : ", flags ", c.flags.c_str());
 }
 
 void GcScheduler::detach() {
@@ -67,7 +70,8 @@ void GcScheduler::afterSubmit() {
   if (!iso_ || !canForce_ || newSpaceIndex_ < 0) return;
   v8::HeapSpaceStatistics s;
   if (!iso_->GetHeapSpaceStatistics(&s, newSpaceIndex_)) return;
-  const double cap = (double)(s.space_used_size() + s.space_available_size());
+  const double cap = std::max((double)(s.space_used_size() + s.space_available_size()),
+                              (double)((size_t)cfg_.semiSpaceMB * 1024 * 1024));
   if (cap <= 0 || s.space_used_size() == 0 || s.space_used_size() < cfg_.minorFraction * cap) return;
   forced_++;
   iso_->RequestGarbageCollectionForTesting(v8::Isolate::kMinorGarbageCollection);
@@ -99,12 +103,13 @@ void GcScheduler::prologue(v8::Isolate*, v8::GCType type, v8::GCCallbackFlags, v
   auto* g = static_cast<GcScheduler*>(data);
   const int d = g->depth_++;
   if (d >= kDepth) return;
-  g->startMs_[d] = steadyMs(); g->startPhase_[d] = g->inFrame_ ? 1 : 0;
-  g->count_[g->startPhase_[d]][kindOf(type)]++;
+  const int kind = kindOf(type);
+  g->startMs_[d] = steadyMs(); g->startPhase_[d] = g->inFrame_ ? 1 : 0; g->startKind_[d] = (uint8_t)kind;
+  g->count_[g->startPhase_[d]][kind]++;
   if (d == 0) { if (g->inFrame_) g->totalPre_++; else g->totalPost_++; }
 }
 
-void GcScheduler::epilogue(v8::Isolate*, v8::GCType, v8::GCCallbackFlags, void* data) {
+void GcScheduler::epilogue(v8::Isolate* iso, v8::GCType, v8::GCCallbackFlags, void* data) {
   auto* g = static_cast<GcScheduler*>(data);
   if (g->depth_ == 0) return;
   const int d = --g->depth_;
@@ -112,6 +117,15 @@ void GcScheduler::epilogue(v8::Isolate*, v8::GCType, v8::GCCallbackFlags, void* 
   const double ms = steadyMs() - g->startMs_[d]; const int ph = g->startPhase_[d];
   if (d == 0) g->totalMs_[ph] += ms;  // outermost pause only: nested weak-callback phases are inside it
   if (ms > g->maxMs_[ph]) g->maxMs_[ph] = ms;
+  if (d == 0 && ms >= 50.0 && iso) {
+    static const char* kNames[kKinds] = {"sc", "mc", "im", "wk"};
+    v8::HeapStatistics hs;
+    iso->GetHeapStatistics(&hs);
+    HOST_LOGI("gc slow: %s %s %.1f ms (heap %.1f/%.1f MB, ext %.1f MB)",
+              ph ? "pre" : "post", kNames[g->startKind_[d]], ms,
+              hs.used_heap_size() / 1048576.0, hs.total_heap_size() / 1048576.0,
+              hs.external_memory() / 1048576.0);
+  }
 }
 
 int GcScheduler::preSubmitPauses() const { int n = 0; for (int k = 0; k < kKinds; ++k) n += count_[1][k]; return n; }

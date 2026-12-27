@@ -58,24 +58,44 @@ void Loop::clearTimer(uint32_t id) {
 
 double Loop::nextDeadline() const { return heap_.empty() ? -1 : std::max(0.0, heap_[0].due - now()); }
 
-double Loop::runOnce(const std::atomic<bool>* stop) {
+double Loop::runOnce(const std::atomic<bool>* stop, double budgetMs) {
   // Run this pass's tasks off a LOCAL vector: a task that pumps the loop again re-enters runOnce, and
   // iterating a member that the nested call swaps re-ran the same task recursively (459 workers spawned by
   // one bridge eval, then a stack overflow, when eval awaited promises that way; it waits on them from the
   // loop now, js/bridge.cpp, and nothing nests, but a nested pass stays safe).
+  const double t0 = budgetMs > 0.0 ? now() : 0.0;
+  bool deferred = false;
   std::vector<Task> run; { std::lock_guard<std::mutex> g(mu_); run.swap(posted_); }
-  for (auto& t : run) { if (stop && *stop) return nextDeadline(); t(); }
+  for (size_t idx = 0; idx < run.size(); ++idx) {
+    if (stop && *stop) return nextDeadline();
+    run[idx]();
+    if (budgetMs > 0.0 && idx + 1 < run.size() && (now() - t0) >= budgetMs) {
+      std::lock_guard<std::mutex> g(mu_);
+      // Preserve FIFO order: put unrun tasks ahead of anything posted while we ran.
+      std::vector<Task> rest;
+      rest.reserve((run.size() - idx - 1) + posted_.size());
+      for (size_t k = idx + 1; k < run.size(); ++k) rest.push_back(std::move(run[k]));
+      for (auto& p : posted_) rest.push_back(std::move(p));
+      posted_.swap(rest);
+      deferred = true;
+      break;
+    }
+  }
+  if (deferred) return 0.0;
+  if (budgetMs > 0.0 && !run.empty() && (now() - t0) >= budgetMs) return 0.0;
   // Timers due now, earliest first. Only those set before this pass: a callback that sets a 0 ms timer does not
   // run it in the same pass (seq is handed out in order, so the first newer one at the top ends the pass).
   const double n = now();
   const uint64_t limit = seq_;
+  bool ranTimer = false;
   while (!heap_.empty() && heap_[0].due <= n && heap_[0].seq < limit && !(stop && *stop)) {
+    if (budgetMs > 0.0 && ranTimer && (now() - t0) >= budgetMs) { deferred = true; break; }
     Timer& t = heap_[0];
     const uint32_t level = t.nesting;
     Task fn;
     if (t.repeat) {
       // An interval is set again from inside its own task: it goes one level deeper each time (HTML).
-      fn = t.fn;  // copy: the callback may clear the interval or set timers (heap_ moves)
+      fn = t.fn;  // copy: the callback may clear or reallocate timers (heap_ moves)
       const double d = std::max(1.0, t.nesting > 5 && t.period < 4 ? 4.0 : t.period);
       t.due = std::max(n, t.due) + d; t.seq = seq_++; t.nesting = level + 1;
       siftDown(0);
@@ -86,8 +106,9 @@ double Loop::runOnce(const std::atomic<bool>* stop) {
     const uint32_t outer = nesting_; nesting_ = level;
     fn();
     nesting_ = outer;
+    ranTimer = true;
   }
-  return nextDeadline();
+  return deferred ? 0.0 : nextDeadline();
 }
 
 }  // namespace host
