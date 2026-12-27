@@ -28,11 +28,23 @@ typedef struct ovrProductArray* ovrProductArrayHandle;
 typedef struct ovrPurchase* ovrPurchaseHandle;
 typedef struct ovrPurchaseArray* ovrPurchaseArrayHandle;
 typedef struct ovrPrice* ovrPriceHandle;
+typedef struct ovrUserProof* ovrUserProofHandle;
+typedef struct ovrGroupPresenceOptions* ovrGroupPresenceOptionsHandle;
+typedef struct ovrInviteOptions* ovrInviteOptionsHandle;
+typedef struct ovrInvitePanelResultInfo* ovrInvitePanelResultInfoHandle;
+typedef struct ovrGroupPresenceJoinIntent* ovrGroupPresenceJoinIntentHandle;
+typedef struct ovrLaunchDetails* ovrLaunchDetailsHandle;
 
 typedef enum ovrAccountAgeCategory_ { ovrAccountAgeCategory_Unknown, ovrAccountAgeCategory_Ch, ovrAccountAgeCategory_Tn, ovrAccountAgeCategory_Ad } ovrAccountAgeCategory;
 typedef enum ovrLeaderboardFilterType_ { ovrLeaderboard_FilterNone, ovrLeaderboard_FilterFriends, ovrLeaderboard_FilterUnknown, ovrLeaderboard_FilterUserIds } ovrLeaderboardFilterType;
 typedef enum ovrLeaderboardStartAt_ { ovrLeaderboard_StartAtTop, ovrLeaderboard_StartAtCenteredOnViewer, ovrLeaderboard_StartAtCenteredOnViewerOrTop, ovrLeaderboard_StartAtUnknown } ovrLeaderboardStartAt;
 typedef enum ovrProductType_ { ovrProductType_Unknown, ovrProductType_DURABLE, ovrProductType_CONSUMABLE, ovrProductType_SUBSCRIPTION } ovrProductType;
+typedef enum ovrLaunchType_ { ovrLaunchType_Unknown, ovrLaunchType_Normal, ovrLaunchType_Invite, ovrLaunchType_Coordinated, ovrLaunchType_Deeplink } ovrLaunchType;
+typedef enum ovrLaunchResult_ { ovrLaunchResult_Unknown, ovrLaunchResult_Success, ovrLaunchResult_FailedRoomFull, ovrLaunchResult_FailedGameAlreadyStarted, ovrLaunchResult_FailedRoomNotFound, ovrLaunchResult_FailedUserDeclined, ovrLaunchResult_FailedOtherReason } ovrLaunchResult;
+typedef enum ovrMessageType_ {
+  ovrMessage_PlatformInitializeAndroidAsynchronous = 0x1AD307B4,
+  ovrMessage_Notification_GroupPresence_JoinIntentReceived = 0x773889F6,
+} ovrMessageType;
 
 constexpr ovrRequest invalidRequestID = 0;
 
@@ -113,7 +125,32 @@ constexpr ovrRequest invalidRequestID = 0;
   X(ovrProductType, ovr_Purchase_GetType, (ovrPurchaseHandle)) \
   X(unsigned long long, ovr_Purchase_GetGrantTime, (ovrPurchaseHandle)) \
   X(unsigned long long, ovr_Purchase_GetExpirationTime, (ovrPurchaseHandle)) \
-  X(const char*, ovr_Purchase_GetDeveloperPayload, (ovrPurchaseHandle))
+  X(const char*, ovr_Purchase_GetDeveloperPayload, (ovrPurchaseHandle)) \
+  X(ovrMessageType, ovr_Message_GetType, (ovrMessageHandle)) \
+  X(ovrRequest, ovr_User_GetUserProof, ()) \
+  X(ovrUserProofHandle, ovr_Message_GetUserProof, (ovrMessageHandle)) \
+  X(const char*, ovr_UserProof_GetNonce, (ovrUserProofHandle)) \
+  X(ovrGroupPresenceOptionsHandle, ovr_GroupPresenceOptions_Create, ()) \
+  X(void, ovr_GroupPresenceOptions_Destroy, (ovrGroupPresenceOptionsHandle)) \
+  X(void, ovr_GroupPresenceOptions_SetDestinationApiName, (ovrGroupPresenceOptionsHandle, const char*)) \
+  X(void, ovr_GroupPresenceOptions_SetLobbySessionId, (ovrGroupPresenceOptionsHandle, const char*)) \
+  X(void, ovr_GroupPresenceOptions_SetIsJoinable, (ovrGroupPresenceOptionsHandle, bool)) \
+  X(ovrRequest, ovr_GroupPresence_Set, (ovrGroupPresenceOptionsHandle)) \
+  X(ovrRequest, ovr_GroupPresence_Clear, ()) \
+  X(ovrRequest, ovr_GroupPresence_LaunchInvitePanel, (ovrInviteOptionsHandle)) \
+  X(ovrInviteOptionsHandle, ovr_InviteOptions_Create, ()) \
+  X(void, ovr_InviteOptions_Destroy, (ovrInviteOptionsHandle)) \
+  X(ovrInvitePanelResultInfoHandle, ovr_Message_GetInvitePanelResultInfo, (ovrMessageHandle)) \
+  X(bool, ovr_InvitePanelResultInfo_GetInvitesSent, (ovrInvitePanelResultInfoHandle)) \
+  X(ovrGroupPresenceJoinIntentHandle, ovr_Message_GetGroupPresenceJoinIntent, (ovrMessageHandle)) \
+  X(const char*, ovr_GroupPresenceJoinIntent_GetDestinationApiName, (ovrGroupPresenceJoinIntentHandle)) \
+  X(const char*, ovr_GroupPresenceJoinIntent_GetLobbySessionId, (ovrGroupPresenceJoinIntentHandle)) \
+  X(ovrLaunchDetailsHandle, ovr_ApplicationLifecycle_GetLaunchDetails, ()) \
+  X(void, ovr_ApplicationLifecycle_LogDeeplinkResult, (const char*, ovrLaunchResult)) \
+  X(ovrLaunchType, ovr_LaunchDetails_GetLaunchType, (ovrLaunchDetailsHandle)) \
+  X(const char*, ovr_LaunchDetails_GetDestinationApiName, (ovrLaunchDetailsHandle)) \
+  X(const char*, ovr_LaunchDetails_GetLobbySessionID, (ovrLaunchDetailsHandle)) \
+  X(const char*, ovr_LaunchDetails_GetTrackingID, (ovrLaunchDetailsHandle))
 
 namespace host::ovr {
 #define HOST_OVR_DECLARE(ret, name, params) inline ret (*name) params = nullptr;

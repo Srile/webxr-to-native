@@ -2,6 +2,7 @@
 import { install as installDigitalGoods } from './digital-goods.js'
 export function install(g) {
   const P = g.__native.platform
+  const inviteWord = (w) => { const s = String(w ?? ''); if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(s)) throw new TypeError('invites: not a short word'); return s }
   if (!P?.available) return
   const appId = g.__native.config?.app?.metaAppId
   const ready = appId ? P.init(String(appId)).then(() => true, (e) => { g.__native.log(3, `horizon init failed: ${e?.message ?? e}`); return false }) : Promise.resolve(false)
@@ -13,6 +14,7 @@ export function install(g) {
     // Never rejects: with no answer the game has to fall back to what it knows (its cache, else the strictest reading).
     ageCategory: () => after(() => P.ageCategory()).catch(() => 'unknown'),
     user: () => after(() => P.user()),
+    ...(typeof P.userProof === 'function' ? { userProof: () => after(() => P.userProof()) } : {}),
     leaderboards: Object.freeze({
       write: (name, score, opts = {}) => after(() => P.lbWrite(String(name), Math.round(score), opts.extra ?? '', !!opts.force)),
       read: (name, opts = {}) => after(() => P.lbRead(String(name), opts.limit ?? 10, opts.filter ?? 'none', opts.startAt ?? 'top')),
@@ -27,6 +29,14 @@ export function install(g) {
       purchase: (sku) => after(() => P.iapCheckout(String(sku))),
       consume: (sku) => after(() => P.iapConsume(String(sku))),
     }),
+    ...(typeof P.invitePresence === 'function' && typeof P.invitePanel === 'function' && typeof P.inviteClear === 'function' && typeof P.inviteArrival === 'function' ? {
+      invites: Object.freeze({
+        presence: (destination, lobby) => { let d, l; try { d = inviteWord(destination); l = inviteWord(lobby) } catch (e) { return Promise.reject(e) } return after(() => P.invitePresence(d, l)) },
+        panel: () => after(() => P.invitePanel()),
+        clear: () => after(() => P.inviteClear()),
+        arrival: () => after(() => P.inviteArrival()).catch(() => null),
+      }),
+    } : {}),
     achievements: Object.freeze({ unlock: (k) => after(() => P.achUnlock(String(k))), add: (k, n = 1) => after(() => P.achAdd(String(k), n)), bits: (k, b) => after(() => P.achBits(String(k), String(b))), all: () => after(() => P.achAll()) }),
   })
   Object.defineProperty(g.navigator, 'horizon', { value: horizon, enumerable: true, configurable: false })
