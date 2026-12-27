@@ -379,7 +379,7 @@ leaves one off carries none of its native code or permissions, and its page does
 | `web.svg` | `false` | SVG images (nanosvg) |
 | `web.serviceWorker` | `false` | `navigator.serviceWorker`; `debug.serviceWorker` logs every load it answers |
 | `web.crossOriginIsolated` | `false` | `crossOriginIsolated` on the page and in workers, as a site's COOP/COEP headers would set it. Engines that pick a threaded build from it (Emscripten pthreads, Wonderland's threads runtime) do so only when it is on; `SharedArrayBuffer`, shared `WebAssembly.Memory` and `WebAssembly.Module` cross to and from workers either way |
-| `network.allow` | `[]` | origins `fetch`, XHR and WebSocket may reach; everything else is refused |
+| `network.allow` | `[]` | origins `fetch`, XHR and WebSocket may reach; everything else is refused. Android and iOS refuse plain HTTP by themselves: an `http://` origin named here (a development server) is let through for its host, no other |
 | `network.webrtc` | `false` | build WebSocket and WebRTC data channels (libdatachannel) into this game; with `media.microphone`, audio tracks too (libsrtp, Opus) |
 | `storage.indexedDB`, `storage.cache` | `false` | IndexedDB, the Cache API (SQLite, under the app's files) |
 | `storage.quotaMB` | `1024` | the origin's databases together; past it a write fails with `QuotaExceededError` |
@@ -510,7 +510,7 @@ ANGLE slice, plus 10 to 17 GB of checkouts. Each archive carries the licences of
 npm run test:runtime                                   # the JS runtime against fake natives (node --test)
 cmake -S host -B build-tests -G Ninja -DHOST_TESTS=ON && ninja -C build-tests
 # no Ninja on PATH? the SDK's: -DCMAKE_MAKE_PROGRAM="$(ls tools/sdk/android/cmake/*/bin/ninja)"
-for t in json_test loop_test audio_test image_test raster_test gl_queue_test render_models_test anchors_test camera_test storage_test video_test; do build-tests/$t; done
+for t in json_test loop_test audio_test image_test raster_test gl_queue_test render_models_test anchors_test camera_test storage_test video_test http_body_test; do build-tests/$t; done
 node tools/test.mjs                                    # on a headset: every app in apps/ against its expected.png
 ```
 
@@ -530,7 +530,7 @@ host/        the native host (C++20, CMake): app/ core/ gl/ js/ xr/ audio/ img/ 
 runtime/     the browser surface in JavaScript (runtime/src) and its tests (runtime/test)
 android/     the Gradle shell that packs the native library, the runtime and the game into an APK
 apps/        test apps (hello-xr, hello-js, hello-rtc, hello-voice, hello-intl, hello-mic, hello-camera, hello-video,
-             hello-anchors, hello-persistent-anchors, hello-shared, hello-storage, hello-sw,
+             hello-anchors, hello-persistent-anchors, hello-shared, hello-storage, hello-sw, hello-fetch,
              gl-bench) and the IWSDK benchmark scenes
 tools/       setup scripts, the builders (pack, mac, win, linux, ios), device, bridge, profile, test, bench
 licenses/    the licence texts of the third-party software the apps contain
