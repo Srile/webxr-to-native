@@ -463,6 +463,8 @@ leaves one off carries none of its native code or permissions, and its page does
 | `gl.antialias` | `false` | flat frames: honour the page's `antialias` with a 4x multisampled drawing buffer |
 | `gl.multiDrawIndirect` | `true` | `WEBGL_multi_draw` as one indirect draw per call where the driver can |
 | `gl.withholdExtensions` | `[]` | WebGL extension names to hide from the page |
+| `gl.programCache` | `false` | keep the driver's binary of every program the page links (`<app cache dir>/gl-program-cache`) and load it on later launches instead of compiling and linking the shaders again. For a page with many programs: a Quest 3's driver keeps a small page's programs between launches by itself (about 50 material-sized ones; this switch gains nothing there), and beyond that none (200 programs: 12.4 s of compiling at every launch, 0.17 s with this on). Keyed on the compiled shader texts, the attribute bindings, the driver and the app build; emptied by an app or driver update, and after a launch that died while a binary was loading (twice in a row: off until the next update). `adb shell setprop debug.webxr.programcache 0` (or `1`) overrides it; `__native.shaderCacheStats()` counts what it did |
+| `gl.programCacheMB` | `32` | that folder's size limit (and at most 1024 programs). The least recently used go first, but none the running launch has used: an app that links more than fits keeps the same programs from launch to launch |
 | `gc.*` | | when V8 collects garbage: `enabled`, `semiSpaceMB` (16), `minorAfterSubmit` (0.25), `idle`, `idleMarginMs`, `flags` |
 | `gc.memoryReducer` | `true` | `false`: V8 runs without its memory reducer (`--no-memory-reducer`), the idle-time mark-compact that gives memory back once the page allocates little, and lowers the heap's limit with it |
 | `gc.pumpBudgetMs` | `0` | XR frames: the most time per frame for V8's own foreground tasks (incremental-marking steps mostly), the rest waiting for the next frame; `0` runs all that are queued. One always runs. `adb shell setprop debug.webxr.pumpbudget <ms>` overrides it |
@@ -473,6 +475,7 @@ leaves one off carries none of its native code or permissions, and its page does
 | `audio.maxNodes` | `512` | the audio graph's node limit |
 | `android.formFactor` | `quest` | `phone` builds a phone APK: no OpenXR, a phone manifest, touch input |
 | `android.frameRate` | `60` | phones: the page's frame rate on a 90/120 Hz display |
+| `android.nonBlockingLifecycle` | `false` | Quest: the activity enters through `host/android/quest_entry.cpp`, whose callbacks do not hold Android's UI thread through a long pass of the page (the stock `native_app_glue` does: on a Quest 3, a key event or an in-page quit during a 9 s pass was an ANR). The UI thread waits at most 1 s for a window the host thread still holds and 1 s for the host's teardown at a quit; the page's saves are written at the host's next safe point when the app is paused (the system's Quit ends a process 1 s after its pause, with the stock glue before a host in a pass has saved); a host that has not ended 5 s after its activity is ended, saves first; no window surface is bound during an XR session. Not yet run through sleep and wake on a headset |
 | `touchControls` | | phones: sticks and buttons drawn over the frame and handed to the page as a standard gamepad (`host/gl/touch_controls.h` has the layout); `showWhen` shows them only while one of the page's elements is visible, `zones` route touches to the page's own touch elements |
 | `steam.appId`, `steam.lib` | | Steamworks (`__native.steam`, host/steam/steam_bind.cpp): the app id and the Steamworks SDK's Android `libsteam_api.so`, packed into the APK and opened at runtime against the device's Steam client (the Steam Frame's Android container provides `libsteamclient.so`) |
 | `debug.inspector`, `debug.port` | `true`, `9229` | the V8 inspector and the debug bridge (off in release builds) |
@@ -621,13 +624,15 @@ ANGLE slice, plus 10 to 17 GB of checkouts. Each archive carries the licences of
 npm run test:runtime                                   # the JS runtime against fake natives (node --test)
 cmake -S host -B build-tests -G Ninja -DHOST_TESTS=ON && ninja -C build-tests
 # no Ninja on PATH? the SDK's: -DCMAKE_MAKE_PROGRAM="$(ls tools/sdk/android/cmake/*/bin/ninja)"
-for t in json_test loop_test gc_policy_test audio_test image_test raster_test gl_queue_test render_models_test anchors_test layers_test camera_test perf_governor_test storage_test video_test http_body_test; do build-tests/$t; done
+for t in json_test loop_test gc_policy_test audio_test image_test raster_test gl_queue_test render_models_test anchors_test layers_test camera_test perf_governor_test storage_test video_test xr_window_state_test activity_entry_test program_cache_test http_body_test; do build-tests/$t; done
 node tools/test.mjs                                    # on a headset: every app in apps/ against its expected.png
 ```
 
 The native unit tests need the sources `tools/setup-linux.sh --sources` (or `tools/setup.sh`) fetches;
 `storage_test` is built once `tools/setup-storage.sh` has fetched SQLite. `video_test` decodes its clips only where
-pkg-config finds a libvpx; without one it tests the demuxer and the colour conversion alone.
+pkg-config finds a libvpx; without one it tests the demuxer and the colour conversion alone. `activity_entry_test`
+(the Quest activity entry of `android.nonBlockingLifecycle` over the NDK's own `native_app_glue`, libandroid
+stubbed) is built where the NDK is (`tools/setup.sh`), on macOS and Linux.
 `apps/bench` holds IWSDK stress scenes that run unchanged in Quest Browser and on the host, for comparing frame
 costs (`tools/bench.mjs`).
 
@@ -641,8 +646,9 @@ host/        the native host (C++20, CMake): app/ core/ gl/ js/ xr/ audio/ img/ 
 runtime/     the browser surface in JavaScript (runtime/src) and its tests (runtime/test)
 android/     the Gradle shell that packs the native library, the runtime and the game into an APK
 apps/        test apps (hello-xr, hello-js, hello-rtc, hello-voice, hello-intl, hello-mic, hello-camera, hello-video,
-             hello-anchors, hello-persistent-anchors, hello-shared, hello-storage, hello-sw, hello-detach, hello-horizon, hello-pacing, hello-fetch, hello-layers,
-             hello-scale, gl-bench) and the IWSDK benchmark scenes
+             hello-anchors, hello-persistent-anchors, hello-shared, hello-storage, hello-sw, hello-detach,
+             hello-horizon, hello-pacing, hello-fetch, hello-layers, hello-program-cache, hello-scale, gl-bench)
+             and the IWSDK benchmark scenes
 tools/       setup scripts, the builders (pack, mac, win, linux, ios), device, bridge, profile, test, bench
 licenses/    the licence texts of the third-party software the apps contain
 third_party/ downloaded by the setup scripts (gitignored)

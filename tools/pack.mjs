@@ -93,6 +93,9 @@ if (video && !opt('--stage')) ensureVideoLibrary(cfg)
 // IndexedDB + Cache API over SQLite (WP-26): only built into a game whose host.json storage asks for either.
 const storage = wantsStorage(cfg)
 if (storage && !opt('--stage')) ensureStorageSources(cfg)
+// android.nonBlockingLifecycle: the Quest activity enters through host/android/quest_entry.cpp, whose callbacks do not
+// hold Android's UI thread for the host thread (the manifest's android.app.func_name); the default is the stock glue's.
+const nonBlockingLifecycle = cfg.android?.nonBlockingLifecycle === true && !phone
 // app.orientation: landscape, portrait, or any (follows the phone, respecting its rotation lock).
 const orientation = { landscape: 'userLandscape', portrait: 'userPortrait', any: 'fullUser' }[app.orientation ?? 'landscape'] ?? 'userLandscape'
 
@@ -251,11 +254,11 @@ writeBackupRules()
 writeNetworkSecurityConfig()
 const task = release ? 'assembleRelease' : 'assembleDebug'
 const versionCode = app.versionCode ?? Math.floor(Date.now() / 60000) % 2000000000
-const gradleArgs = [task, `-Phost.package=${pkg}`, `-Phost.appName=${name}`, `-Phost.versionCode=${versionCode}`, `-Phost.versionName=${appVersion(cfg, cfgPath)}`, `-Phost.osSplash=${osSplash}`, ...(tradeCpu !== null ? [`-Phost.tradeCpuForGpu=${tradeCpu}`] : []), `-Phost.formFactor=${phone ? 'phone' : 'quest'}`, `-Phost.orientation=${orientation}`, `-Phost.webrtc=${webrtc}`, `-Phost.canvasText=${canvasText}`, `-Phost.svg=${svg}`, `-Phost.microphone=${microphone}`, `-Phost.camera=${camera}`, `-Phost.sharedSpaces=${sharedSpaces}`, `-Phost.intl=${intl}`, `-Phost.storage=${storage}`, `-Phost.video=${video}`, `-Phost.metaPlatform=${metaPlatform}`, `-Phost.rateAndReview=${rateAndReview}`, `-Phost.cloudBackup=${cloudBackup}`, `-Phost.cleartext=${cleartextHosts.length > 0}`, '--console=plain', '-q']
+const gradleArgs = [task, `-Phost.package=${pkg}`, `-Phost.appName=${name}`, `-Phost.versionCode=${versionCode}`, `-Phost.versionName=${appVersion(cfg, cfgPath)}`, `-Phost.osSplash=${osSplash}`, ...(tradeCpu !== null ? [`-Phost.tradeCpuForGpu=${tradeCpu}`] : []), `-Phost.formFactor=${phone ? 'phone' : 'quest'}`, `-Phost.orientation=${orientation}`, `-Phost.webrtc=${webrtc}`, `-Phost.canvasText=${canvasText}`, `-Phost.svg=${svg}`, `-Phost.microphone=${microphone}`, `-Phost.camera=${camera}`, `-Phost.sharedSpaces=${sharedSpaces}`, `-Phost.intl=${intl}`, `-Phost.storage=${storage}`, `-Phost.video=${video}`, `-Phost.metaPlatform=${metaPlatform}`, `-Phost.rateAndReview=${rateAndReview}`, `-Phost.cloudBackup=${cloudBackup}`, `-Phost.cleartext=${cleartextHosts.length > 0}`, `-Phost.nonBlockingLifecycle=${nonBlockingLifecycle}`, '--console=plain', '-q']
 const gradleBat = join(root, 'android/gradlew.bat')
 const gradle = process.platform === 'win32' && existsSync(gradleBat) ? gradleBat : existsSync(join(root, 'android/gradlew')) ? join(root, 'android/gradlew') : join(env.ANDROID_HOME ? dirname(dirname(env.ANDROID_HOME)) : root, 'sdk/gradle-8.9/bin/gradle')
 if (!existsSync(join(root, 'android/local.properties'))) writeFileSync(join(root, 'android/local.properties'), `sdk.dir=${(env.ANDROID_HOME ?? '').replace(/\\/g, '/')}\n`)
-console.log(`gradle ${task} package=${pkg}${phone ? ' (phone)' : ''}${webrtc ? ' +webrtc' : ''}${canvasText ? ' +canvasText' : ''}${svg ? ' +svg' : ''}${microphone ? ' +microphone' : ''}${camera ? ' +camera' : ''}${sharedSpaces ? ' +sharedSpaces' : ''}${tradeCpu !== null ? ` +tradeCpuForGpu=${tradeCpu}` : ''}${intl ? ' +intl' : ''}${storage ? ' +storage' : ''}${video ? ' +video' : ''}${metaPlatform ? ' +metaPlatform' : ''}${rateAndReview ? ' +rateAndReview' : ''}${cloudBackup ? ' +cloudBackup' : ''}${cleartextHosts.length ? ` +http (${cleartextHosts.join(', ')})` : ''}`)
+console.log(`gradle ${task} package=${pkg}${phone ? ' (phone)' : ''}${webrtc ? ' +webrtc' : ''}${canvasText ? ' +canvasText' : ''}${svg ? ' +svg' : ''}${microphone ? ' +microphone' : ''}${camera ? ' +camera' : ''}${sharedSpaces ? ' +sharedSpaces' : ''}${tradeCpu !== null ? ` +tradeCpuForGpu=${tradeCpu}` : ''}${intl ? ' +intl' : ''}${storage ? ' +storage' : ''}${video ? ' +video' : ''}${metaPlatform ? ' +metaPlatform' : ''}${rateAndReview ? ' +rateAndReview' : ''}${cloudBackup ? ' +cloudBackup' : ''}${cleartextHosts.length ? ` +http (${cleartextHosts.join(', ')})` : ''}${nonBlockingLifecycle ? ' +nonBlockingLifecycle' : ''}`)
 // gradlew.bat is the Windows entry. cmd splits on spaces, so quote those args (the app name).
 const gradleCmd = process.platform === 'win32' ? gradleArgs.map(a => /[\s"]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a) : gradleArgs
 const r = spawnSync(gradle, gradleCmd, { cwd: join(root, 'android'), env, stdio: 'inherit', shell: process.platform === 'win32' })

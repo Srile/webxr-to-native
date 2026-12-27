@@ -31,6 +31,9 @@ def hostMetaPlatform = !hostPhone && project.hasProperty('host.metaPlatform') &&
 def hostRateAndReview = hostMetaPlatform && project.hasProperty('host.rateAndReview') && project.property('host.rateAndReview') == 'true'
 // Android Auto Backup of the app's files (localStorage, IndexedDB, saves), which Meta Cloud Backup syncs: app.cloudBackup.
 def hostCloudBackup = !hostPhone && project.hasProperty('host.cloudBackup') && project.property('host.cloudBackup') == 'true'
+// The Quest activity's entry (host.json android.nonBlockingLifecycle): host/android/quest_entry.cpp's callbacks, which do
+// not hold Android's UI thread for the host thread, in place of native_app_glue's own (the default).
+def hostNonBlockingLifecycle = !hostPhone && project.hasProperty('host.nonBlockingLifecycle') && project.property('host.nonBlockingLifecycle') == 'true'
 // Camera capture (host.json media.camera): the native capture (CMake HOST_CAMERA) and the headset camera permission
 // (src/camera/AndroidManifest.xml), both only for a game that asks.
 def hostCamera = project.hasProperty('host.camera') && project.property('host.camera') == 'true'
@@ -51,7 +54,7 @@ android {
         targetSdk 34
         versionCode project.property('host.versionCode').toInteger()
         versionName project.property('host.versionName')
-        manifestPlaceholders = [appName: hostAppName, osSplash: hostOsSplash, orientation: hostOrientation, allowBackup: hostCloudBackup ? 'true' : 'false']
+        manifestPlaceholders = [appName: hostAppName, osSplash: hostOsSplash, orientation: hostOrientation, allowBackup: hostCloudBackup ? 'true' : 'false', activityEntry: hostNonBlockingLifecycle ? 'webxrhost_onCreateQuest' : 'ANativeActivity_onCreate']
         if (hostTradeCpuForGpu != null) manifestPlaceholders.tradeCpuForGpu = hostTradeCpuForGpu
         ndk { abiFilters 'arm64-v8a' }
         externalNativeBuild { cmake { arguments '-DANDROID_STL=c++_shared', '-DANDROID_PLATFORM=android-29', "-DHOST_PHONE=${hostPhone ? 'ON' : 'OFF'}", "-DHOST_WEBRTC=${hostWebrtc ? 'ON' : 'OFF'}", "-DHOST_CANVAS_TEXT=${hostCanvasText ? 'ON' : 'OFF'}", "-DHOST_SVG=${hostSvg ? 'ON' : 'OFF'}", "-DHOST_MICROPHONE=${hostMicrophone ? 'ON' : 'OFF'}", "-DHOST_CAMERA=${hostCamera ? 'ON' : 'OFF'}", "-DHOST_V8_INTL=${hostIntl ? 'ON' : 'OFF'}", "-DHOST_STORAGE=${hostStorage ? 'ON' : 'OFF'}", "-DHOST_VIDEO=${hostVideo ? 'ON' : 'OFF'}"; cppFlags '' } }
