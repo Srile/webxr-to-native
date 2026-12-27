@@ -74,9 +74,10 @@ bool OpenXrDevice::createInstance(android_app* app) {
   opt(XR_EXT_HAND_TRACKING_EXTENSION_NAME, extHand_);
   opt(XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME, extHandAim_);
   opt(XR_FB_COLOR_SPACE_EXTENSION_NAME, extColorSpace_);
-  // Compositor layers beside the projection layer (createAuxLayer); a quad layer is core OpenXR.
-  opt(XR_KHR_COMPOSITION_LAYER_EQUIRECT2_EXTENSION_NAME, extEquirect2_);
-  opt(XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME, extCylinder_);
+  if (auxEnabled_) {  // host.json xr.layers: compositor layers beside the projection layer; a quad layer is core OpenXR
+    opt(XR_KHR_COMPOSITION_LAYER_EQUIRECT2_EXTENSION_NAME, extEquirect2_);
+    opt(XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME, extCylinder_);
+  }
   if (renderModels_.enabled()) {  // host.json xr.renderModels: the runtime's own controller models
     bool uuid = false; opt(XR_EXT_UUID_EXTENSION_NAME, uuid);
     opt(XR_EXT_RENDER_MODEL_EXTENSION_NAME, extRenderModel_);
@@ -144,6 +145,7 @@ bool OpenXrDevice::createInstance(android_app* app) {
   if (sceneExt_.passthrough) HOST_LOGI("passthrough system props: capabilities 0x%llx, supportsPassthrough %d", (unsigned long long)ptProps.capabilities, (int)ptProps1.supportsPassthrough);
   HOST_LOGI("passthrough: %s, scene: %s, scene capture: %s, mesh: %s", (sceneExt_.passthrough && ((ptProps.capabilities & XR_PASSTHROUGH_CAPABILITY_BIT_FB) || ptProps1.supportsPassthrough)) ? "yes" : "no", (sceneExt_.spatialEntity && sceneExt_.query && sceneExt_.scene) ? "yes" : "no", sceneExt_.sceneCapture ? "yes" : "no", sceneExt_.meshMeta ? "yes" : "no");
   HOST_LOGI("system: %s, max swapchain %ux%u, hands %d", sp.systemName, sp.graphicsProperties.maxSwapchainImageWidth, sp.graphicsProperties.maxSwapchainImageHeight, extHand_);
+  maxScW_ = sp.graphicsProperties.maxSwapchainImageWidth; maxScH_ = sp.graphicsProperties.maxSwapchainImageHeight; if (sp.graphicsProperties.maxLayerCount > 0) maxLayers_ = sp.graphicsProperties.maxLayerCount;
 
   uint32_t vc = 0;
   XR_CHECK(xrEnumerateViewConfigurationViews(instance_, system_, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 0, &vc, nullptr), "xrEnumerateViewConfigurationViews");
@@ -387,83 +389,145 @@ bool OpenXrDevice::createSwapchain(const SwapchainDesc& d) {
   return true;
 }
 
-// ---- compositor layers beside the projection layer ---------------------------------------------------------------
-bool OpenXrDevice::auxSupported(int kind) const { return kind == kAuxQuad || (kind == kAuxEquirect && extEquirect2_) || (kind == kAuxCylinder && extCylinder_); }
+// ---- compositor layers beside the projection layer (host.json xr.layers) -----------------------------------------
+bool OpenXrDevice::auxSupported(int kind) const { return auxEnabled_ && (kind == kAuxQuad || (kind == kAuxEquirect && extEquirect2_) || (kind == kAuxCylinder && extCylinder_)); }
 
-// One 2D image the page fills by upload (texSubImage2D), sRGB: the page's bytes are sRGB-encoded and stored as they
-// are, and the compositor decodes them when it samples (a 2D RGBA8 swapchain it shows as linear, washed out). A static
-// layer has one image, acquired and released once. No foveation is ever applied to these swapchains, and the page
-// never gets a framebuffer of theirs from the host.
-int OpenXrDevice::createAuxLayer(int kind, int width, int height, bool isStatic) {
-  if (!session_ || !auxSupported(kind) || width <= 0 || height <= 0) return 0;
-  int live = 0; for (auto& a : aux_) if (!a.dead) live++;
+// The texels of every layer's texture together: an 8192x4096 equirect picture and a few panels beside it.
+static constexpr int64_t kAuxMaxTexels = 40000000;
+int OpenXrDevice::createAuxLayer(const AuxLayerDesc& d, uint32_t* texture) {
+  if (texture) *texture = 0;
+  if (!session_ || !auxSupported(d.kind) || d.arraySize < 1 || d.arraySize > 2 || (d.arraySize == 2 && !d.textureArray)) return 0;
+  static const char* kinds[] = {"?", "equirect", "quad", "cylinder"};
+  GLint maxTex = 0; glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTex);
+  const int64_t maxW = std::min<int64_t>(maxScW_ ? maxScW_ : maxTex, maxTex), maxH = std::min<int64_t>(maxScH_ ? maxScH_ : maxTex, maxTex);
+  if (d.width <= 0 || d.height <= 0 || d.width > maxW || d.height > maxH) { HOST_LOGW("layer: a %dx%d %s layer is refused (an image is at most %lldx%lld here)", d.width, d.height, kinds[d.kind], (long long)maxW, (long long)maxH); return 0; }
+  const int depth = d.arraySize;
+  int live = 0; int64_t texels = (int64_t)d.width * d.height * depth;
+  for (auto& a : aux_) { if (!a.dead) live++; texels += (int64_t)a.width * a.height * a.depth; }
   if (live >= kAuxMax || aux_.size() >= 2 * (size_t)kAuxMax) { HOST_LOGW("layer: more than %d compositor layers", (int)kAuxMax); return 0; }
+  if (texels > kAuxMaxTexels) { HOST_LOGW("layer: a %dx%d %s layer is refused (the layers together would hold %lld texels, over %lld)", d.width, d.height, kinds[d.kind], (long long)texels, (long long)kAuxMaxTexels); return 0; }
   BindingGuard keep("aux swapchain");
+  bindGuardFrames_ = kBindGuardFrames;  // the runtime sets each image up at its first use (createSwapchain)
   uint32_t nf = 0; xrEnumerateSwapchainFormats(session_, 0, &nf, nullptr);
   std::vector<int64_t> fmts(nf); xrEnumerateSwapchainFormats(session_, nf, &nf, fmts.data());
+  // sRGB whatever the page's texture is: its bytes are copied as they are (commitAux), and bytes written
+  // sRGB-encoded (an upload, a draw into RGBA8) or encoded by GL (a draw into SRGB8_ALPHA8) are decoded once, by the
+  // compositor. The Quest shows a 2D RGBA8 swapchain as linear, washed out.
   int64_t fmt = 0x8C43;  // GL_SRGB8_ALPHA8
-  if (std::find(fmts.begin(), fmts.end(), fmt) == fmts.end()) fmt = 0x8058;  // GL_RGBA8
+  if (std::find(fmts.begin(), fmts.end(), fmt) == fmts.end()) { fmt = 0x8058; HOST_LOGW("layer: no sRGB swapchain format; RGBA8 (colours may show washed out)"); }
   if (std::find(fmts.begin(), fmts.end(), fmt) == fmts.end()) { HOST_LOGW("layer: no RGBA8 swapchain format"); return 0; }
   XrSwapchainCreateInfo ci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
-  ci.createFlags = isStatic ? XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT : 0;
+  ci.createFlags = d.isStatic ? XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT : 0;
   ci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
-  ci.format = fmt; ci.sampleCount = 1; ci.width = (uint32_t)width; ci.height = (uint32_t)height; ci.faceCount = 1; ci.arraySize = 1; ci.mipCount = 1;
-  AuxLayer a; a.kind = kind; a.width = width; a.height = height; a.isStatic = isStatic;
+  ci.format = fmt; ci.sampleCount = 1; ci.width = (uint32_t)d.width; ci.height = (uint32_t)d.height; ci.faceCount = 1; ci.arraySize = (uint32_t)depth; ci.mipCount = 1;
+  AuxLayer a; a.kind = d.kind; a.width = d.width; a.height = d.height; a.depth = depth; a.isStatic = d.isStatic; a.textureArray = d.textureArray;
   XrResult r = xrCreateSwapchain(session_, &ci, &a.swapchain);
-  if (XR_FAILED(r)) { HOST_LOGW("layer: xrCreateSwapchain %dx%d: %s", width, height, xrResultName(instance_, r)); return 0; }
+  if (XR_FAILED(r)) { HOST_LOGW("layer: xrCreateSwapchain %dx%d: %s", d.width, d.height, xrResultName(instance_, r)); return 0; }
   uint32_t ni = 0; xrEnumerateSwapchainImages(a.swapchain, 0, &ni, nullptr);
   std::vector<XrSwapchainImageOpenGLESKHR> imgs(ni, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
   r = xrEnumerateSwapchainImages(a.swapchain, ni, &ni, (XrSwapchainImageBaseHeader*)imgs.data());
   if (XR_FAILED(r) || ni == 0) { HOST_LOGW("layer: xrEnumerateSwapchainImages: %s", xrResultName(instance_, r)); xrDestroySwapchain(a.swapchain); return 0; }
   for (auto& i : imgs) a.images.push_back(i.image);
+  // The page's texture, made with the page's binding put back (the guard above is for what the runtime changes).
+  const GLenum target = d.textureArray ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D, ifmt = d.format == 0x8C43 ? GL_SRGB8_ALPHA8 : GL_RGBA8;
+  GLint bound = 0; glGetIntegerv(d.textureArray ? GL_TEXTURE_BINDING_2D_ARRAY : GL_TEXTURE_BINDING_2D, &bound);
+  while (glGetError() != GL_NO_ERROR) {}
+  glGenTextures(1, &a.texture); glBindTexture(target, a.texture);
+  if (d.textureArray) glTexStorage3D(target, 1, ifmt, d.width, d.height, depth); else glTexStorage2D(target, 1, ifmt, d.width, d.height);
+  glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  const GLenum made = glGetError();
+  glBindTexture(target, (GLuint)bound);
+  if (made != GL_NO_ERROR) { HOST_LOGW("layer: no %dx%d texture for the page (GL error 0x%x)", d.width, d.height, made); glDeleteTextures(1, &a.texture); xrDestroySwapchain(a.swapchain); return 0; }
   a.id = auxNextId_++;
-  static const char* kinds[] = {"?", "equirect", "quad", "cylinder"};
-  HOST_LOGI("layer #%d %s %dx%d fmt 0x%llx, %u image%s%s", a.id, kinds[kind], width, height, (long long)fmt, ni, ni == 1 ? "" : "s", isStatic ? ", static" : "");
+  HOST_LOGI("layer #%d %s %dx%d x%d, swapchain fmt 0x%llx %u image%s%s, page texture %u fmt 0x%x%s", a.id, kinds[d.kind], d.width, d.height, depth, (long long)fmt, ni, ni == 1 ? "" : "s", d.isStatic ? " static" : "", a.texture, ifmt, d.textureArray ? " array" : "");
+  if (texture) *texture = a.texture;
   aux_.push_back(std::move(a));
-  return aux_.back().id;
+  const int id = aux_.back().id;
+  clearAuxLayer(id);  // never the memory's old contents, also for a page that turns clearOnAccess off
+  return id;
 }
 
-// The image the page fills this frame; released by endFrame before xrEndFrame. A static layer's one image can be
-// acquired once only.
-uint32_t OpenXrDevice::acquireAuxImage(int id) {
+// The layer's texture to transparent black through a framebuffer of the host's, whatever the page's scissor,
+// colour mask and rasterizer discard are; they and the draw binding are left as found (the page's state cache).
+void OpenXrDevice::clearAuxLayer(int id) {
   AuxLayer* a = auxById(id);
-  if (!a || a->dead) return 0;
-  if (a->acquired) return 0;
-  if (a->isStatic && a->released) return 0;
-  BindingGuard keep("aux acquire", &bindGuardHits_, bindGuardFrames_ > 0);
-  uint32_t index = 0; XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-  XrResult r = xrAcquireSwapchainImage(a->swapchain, &ai, &index);
-  if (XR_FAILED(r)) { HOST_LOGW("layer #%d: xrAcquireSwapchainImage: %s", id, xrResultName(instance_, r)); return 0; }
-  XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO}; wi.timeout = 2000000000LL;
-  r = xrWaitSwapchainImage(a->swapchain, &wi);
-  if (r != XR_SUCCESS || index >= a->images.size()) {
-    HOST_LOGW("layer #%d: xrWaitSwapchainImage: %s", id, xrResultName(instance_, r));
-    if (r == XR_SUCCESS) { XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO}; xrReleaseSwapchainImage(a->swapchain, &ri); }
-    return 0;
+  if (!a || a->dead || !a->texture) return;
+  GLint draw = 0; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+  GLboolean cm[4]; glGetBooleanv(GL_COLOR_WRITEMASK, cm);
+  const bool masked = !(cm[0] && cm[1] && cm[2] && cm[3]);
+  const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST), discard = glIsEnabled(GL_RASTERIZER_DISCARD);
+  if (!auxFbo_) glGenFramebuffers(1, &auxFbo_);
+  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, auxFbo_);
+  if (scissor) glDisable(GL_SCISSOR_TEST);
+  if (discard) glDisable(GL_RASTERIZER_DISCARD);
+  if (masked) glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+  static const GLfloat kZero[4] = {0, 0, 0, 0};
+  for (int l = 0; l < a->depth; ++l) {
+    if (a->textureArray) glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, a->texture, 0, l);
+    else glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, a->texture, 0);
+    glClearBufferfv(GL_COLOR, 0, kZero);
   }
-  a->acquired = true;
-  return a->images[index];
+  glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+  if (masked) glColorMask(cm[0], cm[1], cm[2], cm[3]);
+  if (discard) glEnable(GL_RASTERIZER_DISCARD);
+  if (scissor) glEnable(GL_SCISSOR_TEST);
+  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
+}
+
+// The page's texture into the layer's next swapchain image (endFrame, before xrEndFrame). An image whose wait
+// times out stays acquired, as the runtime has it, and is waited for again at the next frame with the texture
+// still dirty: nothing is lost and nothing is acquired twice. A static layer's one image is acquired once.
+void OpenXrDevice::commitAux(AuxLayer& a) {
+  if (!a.waiting) {
+    if (a.isStatic && a.shown) { a.dirty = false; return; }
+    XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+    const XrResult r = xrAcquireSwapchainImage(a.swapchain, &ai, &a.index);
+    if (XR_FAILED(r)) { if (!a.stalled) { a.stalled = true; HOST_LOGW("layer #%d: xrAcquireSwapchainImage: %s", a.id, xrResultName(instance_, r)); } return; }
+    a.waiting = true;
+  }
+  XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO}; wi.timeout = 20000000;  // 20 ms: this is the GL thread's frame
+  XrResult r = xrWaitSwapchainImage(a.swapchain, &wi);
+  if (r != XR_SUCCESS || a.index >= a.images.size()) {
+    if (!a.stalled) { a.stalled = true; HOST_LOGW("layer #%d: xrWaitSwapchainImage: %s; waiting again at the next frame", a.id, xrResultName(instance_, r)); }
+    return;
+  }
+  const GLenum src = a.textureArray ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D, dst = a.depth > 1 ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
+  if (!a.copied) while (glGetError() != GL_NO_ERROR) {}
+  glCopyImageSubData(a.texture, src, 0, 0, 0, 0, a.images[a.index], dst, 0, 0, 0, 0, a.width, a.height, a.depth);
+  if (!a.copied) { a.copied = true; if (const GLenum e = glGetError(); e != GL_NO_ERROR) HOST_LOGW("layer #%d: glCopyImageSubData into its swapchain image: GL error 0x%x (the layer shows nothing)", a.id, e); }
+  XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+  r = xrReleaseSwapchainImage(a.swapchain, &ri);
+  if (XR_FAILED(r)) HOST_LOGW("layer #%d: xrReleaseSwapchainImage: %s", a.id, xrResultName(instance_, r));
+  a.waiting = false; a.dirty = false; a.shown = a.shown || XR_SUCCEEDED(r);
 }
 
 // Never destroyed here: the last submitted frame may still list it, and the compositor shows that frame until the
 // next one. endFrame destroys it after two xrEndFrame calls that did not list it.
 void OpenXrDevice::destroyAuxLayer(int id) { if (AuxLayer* a = auxById(id)) { a->dead = true; a->unlisted = 0; } }
 
+// The frame's list, kept until the page sends another. A layer the page drew in the frame is marked here, once:
+// the list stays, the drawing was this frame's.
 void OpenXrDevice::setAuxOrder(const float* words, int count) {
-  if (count < 0) count = 0;
-  auxOrder_.assign(words, words + (size_t)count * kAuxStride);
+  count = std::clamp(count, 0, (int)kAuxMax + 1);
+  if (count) memcpy(auxOrder_, words, (size_t)count * kAuxStride * sizeof(float));
+  auxCount_ = count;
+  for (int e = 0; e < count; ++e) {
+    const float* w = auxOrder_ + e * kAuxStride;
+    const int id = auxInt(w[0]), bits = auxInt(w[2]);
+    if (id <= 0 || bits < 0 || !(bits & kAuxRedrawn)) continue;
+    if (AuxLayer* a = auxById(id); a && !a->dead) a->dirty = true;
+  }
 }
 
-// The session's swapchains go (the page ended its session, or the host is closing): no frame is submitted after
-// this, so nothing lists them any more.
+// The page's session is over (or the host is closing): no frame is submitted after this, so nothing lists them.
 void OpenXrDevice::destroyAuxLayers() {
-  for (auto& a : aux_) { if (a.acquired) { XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO}; xrReleaseSwapchainImage(a.swapchain, &ri); } xrDestroySwapchain(a.swapchain); }
-  if (!aux_.empty()) HOST_LOGI("layers: %zu destroyed with the session's swapchain", aux_.size());
-  aux_.clear(); auxOrder_.clear(); auxSubmitted_ = -1;
+  for (auto& a : aux_) { xrDestroySwapchain(a.swapchain); if (a.texture) glDeleteTextures(1, &a.texture); }
+  if (!aux_.empty()) HOST_LOGI("layers: %zu destroyed with the page's session", aux_.size());
+  aux_.clear(); auxCount_ = 0; auxSubmitted_ = 0;
 }
 
 void OpenXrDevice::destroySwapchain() {
-  destroyAuxLayers();
   if (!scViews_.empty()) { glDeleteTextures((GLsizei)scViews_.size(), scViews_.data()); scViews_.clear(); }
   if (swapchain_) { xrDestroySwapchain(swapchain_); swapchain_ = XR_NULL_HANDLE; scImages_.clear(); }
   fovApplied_ = -1;
@@ -667,17 +731,20 @@ void OpenXrDevice::bindGuardFrameDone() {
 }
 void OpenXrDevice::endFrameGuarded(const XrFrameInfo& f, bool submit) {
   if (f.colorTexture) { XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO}; xrReleaseSwapchainImage(swapchain_, &ri); }
-  // What the page uploaded into a compositor layer this frame is the layer's picture from this xrEndFrame on.
-  for (auto& a : aux_) if (a.acquired) { XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO}; xrReleaseSwapchainImage(a.swapchain, &ri); a.acquired = false; a.released = true; }
   XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
   union AuxStruct { XrCompositionLayerEquirect2KHR equirect; XrCompositionLayerQuad quad; XrCompositionLayerCylinderKHR cylinder; };
-  AuxStruct auxStructs[kAuxMax]; int auxUsed = 0; int auxListed[kAuxMax];  // ids listed in this frame
-  const XrCompositionLayerBaseHeader* layers[2 + kAuxMax] = {};
+  AuxStruct auxStructs[2 * kAuxMax];  // a stereo layer is one per eye
+  int auxUsed = 0, auxListed[kAuxMax], auxListedN = 0;  // ids listed in this frame
+  // layers[0] is kept for the passthrough layer, which goes under everything else whatever the page's order.
+  const XrCompositionLayerBaseHeader* layers[2 + 2 * kAuxMax] = {};
+  const XrCompositionLayerBaseHeader** list = layers + 1;
   // Quest composites passthrough as a LAYER (the runtime offers only OPAQUE as a blend mode): it goes under the
   // projection layer, whose texels are then blended by their alpha — what the browser does for immersive-ar.
   XrFrameEndInfo ei{XR_TYPE_FRAME_END_INFO}; ei.displayTime = f.displayTime; ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
   uint32_t n = 0;
   if (submit && f.shouldRender) {
+    // What the page drew into a compositor layer's texture this frame is the layer's picture from this xrEndFrame on.
+    for (auto& a : aux_) if (a.dirty && !a.dead) commitAux(a);
     const bool projection = f.colorTexture != 0;
     if (projection) {
       for (uint32_t i = 0; i < 2; ++i) {
@@ -690,59 +757,77 @@ void OpenXrDevice::endFrameGuarded(const XrFrameInfo& f, bool submit) {
       }
       layer.space = baseSpace(); layer.viewCount = 2; layer.views = projViews_; layer.layerFlags = 0;
     }
-    const XrCompositionLayerBaseHeader* pt = projection && blendAlpha_ ? scene_.passthroughLayer() : nullptr;
-    if (pt) {
-      layer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT | (unpremultiplied_ ? XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT : 0);
-    } else if (projection && blendAlpha_ && envAlphaBlend_) {
-      // No passthrough layer (SteamVR on the Steam Frame): the compositor blends the eye buffer with the world by
-      // its alpha.
-      ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND;
-      layer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT | (unpremultiplied_ ? XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT : 0);
-    }
-    auto addProjection = [&] { if (!projection) return; if (pt) layers[n++] = pt; layers[n++] = (XrCompositionLayerBaseHeader*)&layer; };
-    const size_t entries = auxOrder_.size() / kAuxStride;
-    if (entries == 0) addProjection();  // no layer list from the page: the projection layer alone, as ever
-    bool projectionListed = false;
-    for (size_t e = 0; e < entries; ++e) {
-      const float* w = auxOrder_.data() + e * kAuxStride;
-      const int id = (int)w[0];
-      if (id == 0) { if (!projectionListed) { projectionListed = true; addProjection(); } continue; }
-      const AuxLayer* a = auxById(id);
-      // Not shown before its first picture has been released into it, nor once the page has destroyed it.
-      if (!a || a->dead || !a->released || auxUsed >= kAuxMax) continue;
-      const XrSpace space = (int)w[1] == 1 ? viewSpace_ : baseSpace();
-      const int bits = (int)w[2];
-      const XrCompositionLayerFlags flags = ((bits & 1) ? XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT : 0) | ((bits & 2) ? XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT : 0);
-      XrPosef pose; pose.position = {w[3], w[4], w[5]}; pose.orientation = {w[6], w[7], w[8], w[9]};
-      XrSwapchainSubImage sub{}; sub.swapchain = a->swapchain; sub.imageRect.offset = {0, 0}; sub.imageRect.extent = {a->width, a->height}; sub.imageArrayIndex = 0;
-      auxListed[auxUsed] = id;
-      AuxStruct& st = auxStructs[auxUsed++];
-      if (a->kind == kAuxEquirect) {
-        st.equirect = {XR_TYPE_COMPOSITION_LAYER_EQUIRECT2_KHR}; st.equirect.layerFlags = flags; st.equirect.space = space; st.equirect.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-        st.equirect.subImage = sub; st.equirect.pose = pose; st.equirect.radius = w[10]; st.equirect.centralHorizontalAngle = w[11]; st.equirect.upperVerticalAngle = w[12]; st.equirect.lowerVerticalAngle = w[13];
-      } else if (a->kind == kAuxQuad) {
-        st.quad = {XR_TYPE_COMPOSITION_LAYER_QUAD}; st.quad.layerFlags = flags; st.quad.space = space; st.quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-        st.quad.subImage = sub; st.quad.pose = pose; st.quad.size = {w[10], w[11]};
-      } else {
-        st.cylinder = {XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR}; st.cylinder.layerFlags = flags; st.cylinder.space = space; st.cylinder.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-        st.cylinder.subImage = sub; st.cylinder.pose = pose; st.cylinder.radius = w[10]; st.cylinder.centralAngle = w[11]; st.cylinder.aspectRatio = w[12];
+    const uint32_t room = std::min<uint32_t>(maxLayers_, 2 + 2 * kAuxMax) - 1;  // without the passthrough layer's place
+    bool projectionListed = false, below = false;  // below: a compositor layer is listed under the projection layer
+    auto addProjection = [&] { if (!projection || projectionListed || n >= room) return; projectionListed = true; below = n > 0; list[n++] = (XrCompositionLayerBaseHeader*)&layer; };
+    if (auxCount_ == 0) addProjection();  // no layer list from the page: the projection layer alone, as ever
+    // The page's list, back to front. The projection layer shows where the page listed it and not otherwise (its
+    // image holds nothing the page drew when the page left it out).
+    for (int e = 0; e < auxCount_; ++e) {
+      const float* w = auxOrder_ + e * kAuxStride;
+      const int id = auxInt(w[0]), bits = auxInt(w[2]);
+      if (id == 0) { addProjection(); continue; }
+      AuxLayer* a = id > 0 ? auxById(id) : nullptr;
+      // Not shown before its first picture is in its swapchain, nor once the page has destroyed it.
+      if (!a || a->dead || !a->shown || bits < 0 || (bits & kAuxUnlisted) || auxListedN >= kAuxMax) continue;
+      const int layout = auxInt(w[14]), parts = layout == kAuxMono ? 1 : 2;
+      if (n + (uint32_t)parts > room) continue;
+      // One layer the compositor would refuse fails xrEndFrame for every layer, the projection layer included: a
+      // layer whose pose or shape is not valid is left out of the frame instead, and said once.
+      float pq[7];
+      if (!auxLayout(layout, a->width, a->height, a->depth) || !auxPose(w + 3, pq) || !auxShape(a->kind, w + 10)) {
+        if (!a->warned) { a->warned = true; HOST_LOGW("layer #%d: left out while its pose, shape or layout is not valid (position %g %g %g, orientation %g %g %g %g, shape %g %g %g %g, layout %g)", id, w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14]); }
+        continue;
       }
-      layers[n++] = (const XrCompositionLayerBaseHeader*)&st;
+      XrPosef pose; pose.position = {pq[0], pq[1], pq[2]}; pose.orientation = {pq[3], pq[4], pq[5], pq[6]};
+      const XrSpace space = auxInt(w[1]) == 1 ? viewSpace_ : baseSpace();
+      const XrCompositionLayerFlags flags = (bits & kAuxBlend) ? XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT : 0;
+      for (int p = 0; p < parts; ++p) {
+        // GL rows: a top-bottom image has the left eye in its upper half, which is the higher rows.
+        XrSwapchainSubImage sub{}; sub.swapchain = a->swapchain; sub.imageRect.offset = {0, 0}; sub.imageRect.extent = {a->width, a->height}; sub.imageArrayIndex = 0;
+        if (layout == kAuxLeftRight) { sub.imageRect.extent.width = a->width / 2; sub.imageRect.offset.x = p * (a->width / 2); }
+        else if (layout == kAuxTopBottom) { sub.imageRect.extent.height = a->height / 2; sub.imageRect.offset.y = (1 - p) * (a->height / 2); }
+        else if (layout == kAuxArray) sub.imageArrayIndex = (uint32_t)p;
+        const XrEyeVisibility eye = parts == 1 ? XR_EYE_VISIBILITY_BOTH : p == 0 ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;
+        AuxStruct& st = auxStructs[auxUsed++];
+        if (a->kind == kAuxEquirect) {
+          st.equirect = {XR_TYPE_COMPOSITION_LAYER_EQUIRECT2_KHR}; st.equirect.layerFlags = flags; st.equirect.space = space; st.equirect.eyeVisibility = eye;
+          st.equirect.subImage = sub; st.equirect.pose = pose; st.equirect.radius = w[10]; st.equirect.centralHorizontalAngle = std::min(w[11], 6.2831855f);
+          st.equirect.upperVerticalAngle = std::min(w[12], 1.5707964f); st.equirect.lowerVerticalAngle = std::max(w[13], -1.5707964f);
+        } else if (a->kind == kAuxQuad) {
+          st.quad = {XR_TYPE_COMPOSITION_LAYER_QUAD}; st.quad.layerFlags = flags; st.quad.space = space; st.quad.eyeVisibility = eye;
+          st.quad.subImage = sub; st.quad.pose = pose; st.quad.size = {w[10], w[11]};
+        } else {
+          st.cylinder = {XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR}; st.cylinder.layerFlags = flags; st.cylinder.space = space; st.cylinder.eyeVisibility = eye;
+          st.cylinder.subImage = sub; st.cylinder.pose = pose; st.cylinder.radius = w[10]; st.cylinder.centralAngle = std::min(w[11], 6.2831855f); st.cylinder.aspectRatio = w[12];
+        }
+        list[n++] = (const XrCompositionLayerBaseHeader*)&st;
+      }
+      auxListed[auxListedN++] = id;
     }
-    if (entries > 0 && n == 0) addProjection();  // a list that shows nothing yet: never an empty frame
+    const XrCompositionLayerBaseHeader* pt = blendAlpha_ && n ? scene_.passthroughLayer() : nullptr;
+    // The projection layer's texels are blended by their alpha over passthrough, and over a compositor layer the
+    // page listed under it (three.js lists its quad and cylinder layers first and draws a hole of alpha 0 where
+    // each shows): opaque, it would hide them.
+    if (projectionListed && (pt || below || (blendAlpha_ && envAlphaBlend_)))
+      layer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT | (unpremultiplied_ ? XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT : 0);
+    if (pt) { layers[0] = pt; list = layers; ++n; }
+    // No passthrough layer (SteamVR on the Steam Frame): the compositor blends the frame with the world by its alpha.
+    else if (blendAlpha_ && envAlphaBlend_ && n) ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND;
   }
-  ei.layerCount = n; ei.layers = n ? layers : nullptr;
+  ei.layerCount = n; ei.layers = n ? list : nullptr;
   XrResult r = xrEndFrame(session_, &ei);
-  if (XR_FAILED(r)) HOST_LOGW("xrEndFrame: %s (%u layers)", xrResultName(instance_, r), n);
-  if (auxUsed != auxSubmitted_) { auxSubmitted_ = auxUsed; HOST_LOGI("layers: xrEndFrame now lists %u (%d beside the projection layer): %s", n, auxUsed, xrResultName(instance_, r)); }
+  if (XR_FAILED(r) && r != endResult_) HOST_LOGW("xrEndFrame: %s (%u layers; said again when the result changes)", xrResultName(instance_, r), n);
+  endResult_ = r;
+  if (auxListedN != auxSubmitted_) { auxSubmitted_ = auxListedN; HOST_LOGI("layers: xrEndFrame now lists %u (%d beside the projection layer): %s", n, auxListedN, xrResultName(instance_, r)); }
   // A destroyed layer's swapchain goes once two frames have been submitted without it: the compositor shows the last
   // submitted frame until the next one, and the driver must never be left referencing a freed image.
   for (size_t i = 0; i < aux_.size();) {
     AuxLayer& a = aux_[i];
-    bool listed = false; for (int k = 0; k < auxUsed; ++k) if (auxListed[k] == a.id) listed = true;
+    bool listed = false; for (int k = 0; k < auxListedN; ++k) if (auxListed[k] == a.id) listed = true;
     if (a.dead && !listed && ++a.unlisted >= 2) {
       HOST_LOGI("layer #%d destroyed (%d frames after it left the list)", a.id, a.unlisted);
-      xrDestroySwapchain(a.swapchain); aux_.erase(aux_.begin() + (long)i);
+      xrDestroySwapchain(a.swapchain); if (a.texture) glDeleteTextures(1, &a.texture); aux_.erase(aux_.begin() + (long)i);
       continue;
     }
     ++i;
@@ -754,6 +839,7 @@ void OpenXrDevice::destroy() {
   input_.destroy();
   scene_.destroy();
   anchors_.destroy();
+  destroyAuxLayers();
   destroySwapchain();
   if (localSpace_) xrDestroySpace(localSpace_); if (stageSpace_) xrDestroySpace(stageSpace_); if (viewSpace_) xrDestroySpace(viewSpace_);
   if (floorSpace_) xrDestroySpace(floorSpace_);

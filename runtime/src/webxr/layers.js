@@ -1,259 +1,184 @@
-// layers.js — WebXR Layers' compositor layers beside the projection layer: XREquirectLayer, XRQuadLayer and
-// XRCylinderLayer, made by XRWebGLBinding.createEquirectLayer / createQuadLayer / createCylinderLayer and filled
-// through XRWebGLBinding.getSubImage. IWER has projection layers only; these are the host's own, over
-// `__native.xr.layerCreate / layerAcquire / layerDestroy / setLayers` (host/xr/openxr_device.cpp createAuxLayer:
-// XR_KHR_composition_layer_equirect2, XrCompositionLayerQuad, XR_KHR_composition_layer_cylinder).
+// layers.js — WebXR Layers' quad, cylinder and equirect layers over native compositor layers (host.json xr.layers).
+//
+// The layers themselves are IWER's (iwer/lib/host/content-layers.js: XRQuadLayer, XRCylinderLayer, the binding's
+// createQuadLayer / createCylinderLayer / getSubImage, the layouts, isStatic and needsRedraw, the layer's pose in the
+// base space every frame). This file is the host side of that contract, over `__native.xr.layerCreate / layerClear /
+// layerDestroy / setLayers` (host/xr/openxr_device.cpp createAuxLayer):
+//   beginSwapchain({ layer })    a native layer: a swapchain, and ONE texture the page draws for the layer's life
+//   getLayerColorTexture(id)     that texture; cleared on the frame's first access (clearOnAccess)
+//   submitLayers(list)           the frame's list as one Float32Array record per layer, sent when it changed or
+//                                a layer was drawn
+//   releaseSwapchain(id)         layer.destroy()
+// and XREquirectLayer / createEquirectLayer, which IWER lacks, built on the same machinery.
 //
 // Why a page wants them: the runtime composites such a layer on every display refresh from the last frame the app
-// submitted, at the head's newest pose, whatever the app's own frame rate. A loading picture in an equirect layer
-// stays steady while the page compiles shaders and delivers a frame a second.
+// submitted, at the head's newest pose, whatever the app's own frame rate, and samples it once, at the display's
+// resolution (sharper text than a quad drawn into the eye buffer).
 //
-// What is implemented (what a page that uploads a picture needs):
-// - `layout: 'mono'` (or 'default'), `textureType: 'texture'`, one mip level, an RGBA colour format. The swapchain is
-//   sRGB: the page's sRGB-encoded bytes are stored as they are and decoded by the compositor.
-// - `isStatic`: one image, drawn once (`needsRedraw` is true until it has been). A layer that is not static gives a
-//   new image at each getSubImage, to be drawn whole.
-// - `space` (any XRSpace) and `transform`, re-read every frame: moving a layer costs no upload. A layer in the
-//   viewer space (or an offset of it) is submitted head-locked.
-// - `blendTextureSourceAlpha` (default false: the layer is opaque), premultiplied alpha as WebXR has it.
-// - The page's order in `renderState.layers` is the compositor's, back to front, the projection layer included.
-//   A list set during a frame (updateRenderState) is submitted with that frame already.
-// - `destroy()`: the native swapchain goes two submitted frames after the layer left the list (never while the
-//   compositor may still show it).
-// Not implemented: stereo layouts, texture arrays, mip levels, depth, XRMediaBinding, cube layers, the `redraw` event.
-import { XRCompositionLayer, XRProjectionLayer, XRWebGLSubImage, XRViewport, XRSpace, XRRigidTransform, P_SPACE, P_REF_SPACE, P_SESSION, P_WEBGL_BINDING } from 'iwer/lib/host.js'
+// What native does with the page's texture is in openxr_device.h: a frame in which the page drew it copies it into
+// the layer's swapchain at the submit. So nothing here waits on the GL thread after the layer is made, and steady
+// frames allocate nothing.
+import { XRContentLayer, P_CONTENT_LAYER, P_SESSION, P_WEBGL_BINDING } from 'iwer/lib/host.js'
 
 export const KIND_EQUIRECT = 1, KIND_QUAD = 2, KIND_CYLINDER = 3
-export const LAYER_STRIDE = 16, LAYER_MAX = 8   // host/xr/openxr_device.h kAuxStride, kAuxMax
-const GL_SRGB8_ALPHA8 = 0x8C43
-const P_HOST_LAYER = Symbol('@webxr-host/layer')
-
-// 4x4 column-major helpers over the scratch below (no allocation per frame).
-const mA = new Float32Array(16), mB = new Float32Array(16)
-function mul(out, a, b) {
-  for (let c = 0; c < 4; c++) {
-    const b0 = b[c * 4], b1 = b[c * 4 + 1], b2 = b[c * 4 + 2], b3 = b[c * 4 + 3]
-    out[c * 4] = a[0] * b0 + a[4] * b1 + a[8] * b2 + a[12] * b3
-    out[c * 4 + 1] = a[1] * b0 + a[5] * b1 + a[9] * b2 + a[13] * b3
-    out[c * 4 + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3
-    out[c * 4 + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3
+export const LAYER_STRIDE = 16, LAYER_MAX = 8                      // host/xr/openxr_device.h kAuxStride, kAuxMax
+export const FLAG_BLEND = 1, FLAG_REDRAWN = 4, FLAG_UNLISTED = 8   // kAuxBlend, kAuxRedrawn, kAuxUnlisted
+const LAYOUT = { mono: 0, 'stereo-left-right': 1, 'stereo-top-bottom': 2, stereo: 3 }
+const KIND = { equirect: KIND_EQUIRECT, quad: KIND_QUAD, cylinder: KIND_CYLINDER }
+const GL_RGBA8 = 0x8058, GL_SRGB8_ALPHA8 = 0x8C43
+const TWO_PI = Math.PI * 2, HALF_PI = Math.PI / 2
+// XRLayerInit.colorFormat → the format of the texture the page draws. The layer has alpha either way.
+function textureFormat(f) {
+  switch (f) {
+    case 0x1908: case 0x1907: case 0x8058: case 0x8051: return GL_RGBA8          // RGBA, RGB, RGBA8, RGB8
+    case 0x8C42: case 0x8C40: case 0x8C43: case 0x8C41: return GL_SRGB8_ALPHA8   // SRGB_ALPHA_EXT, SRGB_EXT, SRGB8_ALPHA8, SRGB8
   }
+  return 0
 }
-// A rigid matrix's position and unit quaternion into out[at .. at + 6].
-function writePose(out, at, m) {
-  out[at] = m[12]; out[at + 1] = m[13]; out[at + 2] = m[14]
-  const m00 = m[0], m11 = m[5], m22 = m[10], tr = m00 + m11 + m22
-  let x, y, z, w
-  if (tr > 0) { const s = Math.sqrt(tr + 1) * 2; w = s / 4; x = (m[6] - m[9]) / s; y = (m[8] - m[2]) / s; z = (m[1] - m[4]) / s }
-  else if (m00 > m11 && m00 > m22) { const s = Math.sqrt(1 + m00 - m11 - m22) * 2; w = (m[6] - m[9]) / s; x = s / 4; y = (m[1] + m[4]) / s; z = (m[8] + m[2]) / s }
-  else if (m11 > m22) { const s = Math.sqrt(1 + m11 - m00 - m22) * 2; w = (m[8] - m[2]) / s; x = (m[1] + m[4]) / s; y = s / 4; z = (m[6] + m[9]) / s }
-  else { const s = Math.sqrt(1 + m22 - m00 - m11) * 2; w = (m[1] - m[4]) / s; x = (m[8] + m[2]) / s; y = (m[6] + m[9]) / s; z = s / 4 }
-  const len = Math.hypot(x, y, z, w) || 1
-  out[at + 3] = x / len; out[at + 4] = y / len; out[at + 5] = z / len; out[at + 6] = w / len
-}
-const isViewer = (space) => { const r = space[P_REF_SPACE]; return !!r && r.type === 'viewer' }
-// The layer's pose into out[at .. at + 6]; returns 1 when it hangs off the viewer space (head-locked), else 0 (the
-// host's base space, IWER's global space). `transform` is the layer's own, in `space`.
-function layerPose(out, at, space, transform) {
-  const chain = []
-  let viewer = 0
-  for (let s = space; s; s = s[P_SPACE].parentSpace) {
-    const parent = s[P_SPACE].parentSpace
-    if (isViewer(s) && !(parent && isViewer(parent))) { viewer = 1; break }  // the viewer space itself: the head
-    chain.push(s[P_SPACE].offsetMatrix)
-  }
-  let cur = mA, next = mB
-  cur.fill(0); cur[0] = cur[5] = cur[10] = cur[15] = 1
-  for (let i = chain.length - 1; i >= 0; i--) { mul(next, cur, chain[i]); const t = cur; cur = next; next = t }
-  if (transform) { mul(next, cur, transform.matrix); cur = next }
-  writePose(out, at, cur)
-  return viewer
+const numberOr = (v, d) => (v === undefined ? d : Number(v))
+
+// WebXR Layers' XREquirectLayer: the inside of a sphere (or a part of one) around `transform`. An IWER content
+// layer like the other two; `radius` 0 is infinitely far.
+export class XREquirectLayer extends XRContentLayer {
+  get radius() { return this[P_CONTENT_LAYER].radius }
+  set radius(v) { this[P_CONTENT_LAYER].radius = Number(v) }
+  get centralHorizontalAngle() { return this[P_CONTENT_LAYER].centralAngle }
+  set centralHorizontalAngle(v) { this[P_CONTENT_LAYER].centralAngle = Number(v) }
+  get upperVerticalAngle() { return this[P_CONTENT_LAYER].upperVerticalAngle }
+  set upperVerticalAngle(v) { this[P_CONTENT_LAYER].upperVerticalAngle = Number(v) }
+  get lowerVerticalAngle() { return this[P_CONTENT_LAYER].lowerVerticalAngle }
+  set lowerVerticalAngle(v) { this[P_CONTENT_LAYER].lowerVerticalAngle = Number(v) }
 }
 
-const num = (v, d) => (typeof v === 'number' && Number.isFinite(v) ? v : d)
-
-// Installs the layer classes and the binding's factories. `host` is index.js's side:
-//   nx            __native.xr
-//   wrapTexture   GL texture name -> WebGLTexture
-//   releaseTexture(tex)  the wrapper of a swapchain image that is going away
-//   frameId()     the running host frame's serial; inFrame() whether one is running
+// `host` is index.js's side:
+//   nx                  __native.xr
+//   caps()              __native.xr.caps(): quadLayers, cylinderLayers, equirectLayers
+//   wrapTexture(name)   GL texture name -> WebGLTexture
+//   releaseTexture(tex) the wrapper of a layer's texture that is going away
+//   frameId()           the running host frame's serial
+//   firstLayer()        a layer exists: XR frames drive the page from here on
 //   log(level, text)
-// Returns { XREquirectLayer, XRQuadLayer, XRCylinderLayer, extend(BindingClass), sync(session), end() }.
+// Returns { hooks, init, created, createEquirect, frameDone, end }.
 export function installLayers(g, host) {
   const DOMException = g.DOMException || globalThis.DOMException
   const nx = host.nx
-  const live = new Set()
+  const records = new Map()   // native layer id -> { id, kind, texture, clear, clearedFrame, state }
 
-  class XRHostCompositionLayer extends XRCompositionLayer {
-    constructor(session, kind, init) {
-      if (!init || !(init.space instanceof XRSpace)) throw new TypeError('The layer needs an XRSpace as its `space`.')
-      const layout = init.layout === undefined ? 'mono' : init.layout
-      if (layout !== 'mono' && layout !== 'default') throw new DOMException("Only layout 'mono' is supported for this layer.", 'NotSupportedError')
-      if (init.textureType !== undefined && init.textureType !== 'texture') throw new DOMException("Only textureType 'texture' is supported for this layer.", 'NotSupportedError')
-      const width = init.viewPixelWidth | 0, height = init.viewPixelHeight | 0
-      if (!(width > 0) || !(height > 0)) throw new TypeError('viewPixelWidth and viewPixelHeight must be positive.')
-      if (init.transform != null && !(init.transform instanceof XRRigidTransform)) throw new TypeError('transform must be an XRRigidTransform.')
-      super({ session, layout: 'mono' })
-      const isStatic = !!init.isStatic
-      let id = 0
-      try { id = nx.layerCreate(kind, width, height, isStatic) | 0 } catch (e) { host.log(3, 'xr.layerCreate failed: ' + e) }
-      if (!id) throw new DOMException('The compositor layer could not be created.', 'OperationError')
-      this[P_HOST_LAYER] = {
-        id, kind, width, height, isStatic, session,
-        space: init.space, transform: init.transform || new XRRigidTransform(),
-        blend: !!init.blendTextureSourceAlpha, drawn: false, destroyed: false,
-        acquiredFrame: -1, sub: null, textures: [],
-        p0: 0, p1: 0, p2: 0, p3: 0,
-      }
-      live.add(this)
-    }
-    get space() { return this[P_HOST_LAYER].space }
-    set space(v) { if (!(v instanceof XRSpace)) throw new TypeError('space must be an XRSpace.'); this[P_HOST_LAYER].space = v }
-    get transform() { return this[P_HOST_LAYER].transform }
-    set transform(v) { if (!(v instanceof XRRigidTransform)) throw new TypeError('transform must be an XRRigidTransform.'); this[P_HOST_LAYER].transform = v }
-    get isStatic() { return this[P_HOST_LAYER].isStatic }
-    get needsRedraw() { const s = this[P_HOST_LAYER]; return !s.destroyed && !s.drawn }
-    get blendTextureSourceAlpha() { return this[P_HOST_LAYER].blend }
-    set blendTextureSourceAlpha(v) { this[P_HOST_LAYER].blend = !!v }
-    get mipLevels() { return 1 }
-    destroy() {
-      const s = this[P_HOST_LAYER]
-      if (s.destroyed) return
-      s.destroyed = true
-      live.delete(this)
-      for (let i = 0; i < s.textures.length; i++) { try { host.releaseTexture(s.textures[i]) } catch (e) {} }
-      s.textures.length = 0
-      if (s.sub) s.sub.colorTexture = null
-      try { nx.layerDestroy(s.id) } catch (e) { host.log(2, 'xr.layerDestroy failed: ' + e) }
-    }
+  // ---- IWER's hooks (XRHostBackend) ------------------------------------------------------------------------
+  // beginSwapchain for a layer. A refusal the page can act on is thrown (it passes through IWER's create); null is
+  // IWER's OperationError.
+  function create(o) {
+    const kind = KIND[o.layer] | 0, c = host.caps()
+    if (!(kind === KIND_QUAD ? c.quadLayers : kind === KIND_CYLINDER ? c.cylinderLayers : kind === KIND_EQUIRECT && c.equirectLayers))
+      throw new DOMException("This system's runtime does not composite " + o.layer + ' layers.', 'NotSupportedError')
+    const format = textureFormat(o.format >>> 0)
+    if (!format) throw new DOMException('colorFormat 0x' + (o.format >>> 0).toString(16) + ' is not supported for a ' + o.layer + ' layer (RGBA8 or SRGB8_ALPHA8).', 'NotSupportedError')
+    let res = null
+    try { res = nx.layerCreate(kind, o.width | 0, o.height | 0, !!o.isStatic, o.arraySize === 2 ? 2 : 1, format, o.textureType === 'texture-array') } catch (e) { host.log(3, 'xr.layerCreate failed: ' + e) }
+    if (!res || !(res.id > 0)) return null
+    const texture = host.wrapTexture(res.texture)
+    // the page may not delete it (webgl/context.js deleteTexture), as a browser's opaque texture
+    if (texture && typeof texture === 'object') { try { texture._ifmt = format; texture._hostOwned = true } catch (e) {} }
+    records.set(res.id, { id: res.id, kind, texture, clear: true, clearedFrame: -1, state: null })
+    host.firstLayer()
+    return { id: res.id, width: o.width, height: o.height, arraySize: o.arraySize }
   }
-
-  class XREquirectLayer extends XRHostCompositionLayer {
-    constructor(session, init) {
-      super(session, KIND_EQUIRECT, init)
-      const s = this[P_HOST_LAYER]
-      s.p0 = num(init.radius, 0); s.p1 = num(init.centralHorizontalAngle, 6.283185307179586); s.p2 = num(init.upperVerticalAngle, 1.5707963267948966); s.p3 = num(init.lowerVerticalAngle, -1.5707963267948966)
-    }
-    get radius() { return this[P_HOST_LAYER].p0 } set radius(v) { this[P_HOST_LAYER].p0 = num(v, 0) }
-    get centralHorizontalAngle() { return this[P_HOST_LAYER].p1 } set centralHorizontalAngle(v) { this[P_HOST_LAYER].p1 = num(v, 6.283185307179586) }
-    get upperVerticalAngle() { return this[P_HOST_LAYER].p2 } set upperVerticalAngle(v) { this[P_HOST_LAYER].p2 = num(v, 1.5707963267948966) }
-    get lowerVerticalAngle() { return this[P_HOST_LAYER].p3 } set lowerVerticalAngle(v) { this[P_HOST_LAYER].p3 = num(v, -1.5707963267948966) }
-  }
-  // WebXR's quad `width` and `height` are half extents (three.js passes its plane's size / 2): the quad spans
-  // -width..+width. OpenXR's XrExtent2Df is the whole size; sync() doubles them.
-  class XRQuadLayer extends XRHostCompositionLayer {
-    constructor(session, init) {
-      super(session, KIND_QUAD, init)
-      const s = this[P_HOST_LAYER]
-      s.p0 = num(init.width, 1); s.p1 = num(init.height, 1)
-    }
-    get width() { return this[P_HOST_LAYER].p0 } set width(v) { this[P_HOST_LAYER].p0 = num(v, 1) }
-    get height() { return this[P_HOST_LAYER].p1 } set height(v) { this[P_HOST_LAYER].p1 = num(v, 1) }
-  }
-  class XRCylinderLayer extends XRHostCompositionLayer {
-    constructor(session, init) {
-      super(session, KIND_CYLINDER, init)
-      const s = this[P_HOST_LAYER]
-      s.p0 = num(init.radius, 2); s.p1 = num(init.centralAngle, 0.78539); s.p2 = num(init.aspectRatio, 2)
-    }
-    get radius() { return this[P_HOST_LAYER].p0 } set radius(v) { this[P_HOST_LAYER].p0 = num(v, 2) }
-    get centralAngle() { return this[P_HOST_LAYER].p1 } set centralAngle(v) { this[P_HOST_LAYER].p1 = num(v, 0.78539) }
-    get aspectRatio() { return this[P_HOST_LAYER].p2 } set aspectRatio(v) { this[P_HOST_LAYER].p2 = num(v, 2) }
-  }
-  for (const [C, name] of [[XREquirectLayer, 'XREquirectLayer'], [XRQuadLayer, 'XRQuadLayer'], [XRCylinderLayer, 'XRCylinderLayer']]) Object.defineProperty(C, 'name', { value: name })
-
-  const sessionOf = (binding) => {
-    const session = binding[P_WEBGL_BINDING].session
-    if (session[P_SESSION].ended) throw new DOMException('The XRSession of this XRWebGLBinding has already ended.', 'InvalidStateError')
-    if (!session[P_SESSION].host) throw new DOMException('Compositor layers need a session driven by the host.', 'NotSupportedError')
-    return session
-  }
-  // The factories go on the binding's prototype only for the kinds the runtime composites, so a page's feature test
-  // ('createEquirectLayer' in XRWebGLBinding.prototype) is true exactly when the layer will show.
-  function extend(Binding, caps) {
-    const proto = Binding.prototype
-    const define = (name, value) => { if (!Object.prototype.hasOwnProperty.call(proto, name)) Object.defineProperty(proto, name, { value, writable: true, configurable: true, enumerable: false }) }
-    if (!nx || typeof nx.layerCreate !== 'function' || typeof nx.setLayers !== 'function') return false
-    if (caps.equirectLayers) define('createEquirectLayer', function createEquirectLayer(init) { return new XREquirectLayer(sessionOf(this), init) })
-    if (caps.quadLayers) define('createQuadLayer', function createQuadLayer(init) { return new XRQuadLayer(sessionOf(this), init) })
-    if (caps.cylinderLayers) define('createCylinderLayer', function createCylinderLayer(init) { return new XRCylinderLayer(sessionOf(this), init) })
-    if (!(caps.equirectLayers || caps.quadLayers || caps.cylinderLayers)) return false
-    define('getSubImage', function getSubImage(layer, frame) {
-      if (!(layer instanceof XRHostCompositionLayer)) throw new TypeError('getSubImage expects an equirect, quad or cylinder layer.')
-      if (!frame || typeof frame !== 'object') throw new TypeError('getSubImage expects an XRFrame.')
-      const s = layer[P_HOST_LAYER]
-      if (s.destroyed) throw new DOMException('The layer has been destroyed.', 'InvalidStateError')
-      if (!host.inFrame()) throw new DOMException('getSubImage must be called within an XR frame.', 'InvalidStateError')
-      if (s.sub === null) s.sub = new XRWebGLSubImage({ viewport: new XRViewport(0, 0, s.width, s.height), arrayLayer: 0, textureSize: { width: s.width, height: s.height } })
+  function getLayerColorTexture(id) {
+    const rec = records.get(id)
+    if (rec === undefined) return null
+    if (rec.clear) {
       const now = host.frameId()
-      if (s.acquiredFrame !== now) {
-        if (s.isStatic && s.drawn) throw new DOMException('A static layer is drawn once.', 'InvalidStateError')
-        let name = 0
-        try { name = nx.layerAcquire(s.id) >>> 0 } catch (e) { host.log(3, 'xr.layerAcquire failed: ' + e) }
-        if (!name) throw new DOMException("The layer's image could not be acquired.", 'OperationError')
-        const tex = host.wrapTexture(name)
-        if (tex && typeof tex === 'object') { try { tex._ifmt = GL_SRGB8_ALPHA8 } catch (e) {} if (s.textures.indexOf(tex) < 0) s.textures.push(tex) }
-        s.sub.colorTexture = tex
-        s.acquiredFrame = now
-        s.drawn = true
-      }
-      return s.sub
-    })
-    return true
+      if (rec.clearedFrame !== now) { rec.clearedFrame = now; try { nx.layerClear(id) } catch (e) { host.log(3, 'xr.layerClear failed: ' + e) } }
+    }
+    return rec.texture
   }
-
-  // The frame's layer order to native, when it changed: one record of LAYER_STRIDE floats per layer, back to front.
+  function releaseSwapchain(id) {
+    const rec = records.get(id)
+    if (rec === undefined) return
+    records.delete(id)
+    try { host.releaseTexture(rec.texture) } catch (e) {}
+    try { nx.layerDestroy(id) } catch (e) { host.log(2, 'xr.layerDestroy failed: ' + e) }
+  }
+  // The frame's list to native: one record of LAYER_STRIDE floats per layer, back to front (openxr_device.h).
   const order = new Float32Array((LAYER_MAX + 1) * LAYER_STRIDE), sent = new Float32Array(order.length)
   let sentCount = 0
-  function sync(session) {
-    if (!nx || typeof nx.setLayers !== 'function') return
-    // The list the page has just set (it becomes the session's render state as the next frame starts) already
-    // decides this frame's submit: a layer made and filled in this frame shows from this frame, not the next. Its
-    // picture is in its swapchain by then (native lists a layer only once its first image has been released).
-    const pending = session[P_SESSION].pendingRenderState
-    const list = pending && pending.layers ? pending.layers : session.renderState.layers
-    let count = 0, extra = 0, projection = false
-    if (list && live.size > 0) {
-      for (let i = 0; i < list.length && count <= LAYER_MAX; i++) {
-        const layer = list[i], at = count * LAYER_STRIDE
-        if (layer instanceof XRHostCompositionLayer) {
-          const s = layer[P_HOST_LAYER]
-          if (s.destroyed || extra >= LAYER_MAX) continue
-          order[at] = s.id
-          order[at + 1] = layerPose(order, at + 3, s.space, s.transform)
-          order[at + 2] = s.blend ? 1 : 0
-          order[at + 10] = s.kind === KIND_QUAD ? s.p0 * 2 : s.p0; order[at + 11] = s.kind === KIND_QUAD ? s.p1 * 2 : s.p1; order[at + 12] = s.p2; order[at + 13] = s.p3
-          order[at + 14] = 0; order[at + 15] = 0
-          count++; extra++
-        } else if (layer instanceof XRProjectionLayer && !projection) {
-          projection = true
-          order.fill(0, at, at + LAYER_STRIDE)
-          count++
-        }
-      }
-    }
-    if (extra === 0) count = 0   // the projection layer alone: native's default
-    let same = count === sentCount
-    for (let i = 0, n = count * LAYER_STRIDE; same && i < n; i++) if (order[i] !== sent[i]) same = false
-    if (same) return
+  function send(count) {
     sent.set(order); sentCount = count
     try { nx.setLayers(order, count) } catch (e) { host.log(3, 'xr.setLayers failed: ' + e) }
   }
-  // The session is over: its native swapchains went with it. The page's layer objects are dead.
-  function end() {
-    for (const layer of live) {
-      const s = layer[P_HOST_LAYER]
-      s.destroyed = true
-      for (let i = 0; i < s.textures.length; i++) { try { host.releaseTexture(s.textures[i]) } catch (e) {} }
-      s.textures.length = 0
-      if (s.sub) s.sub.colorTexture = null
+  function submitLayers(list) {
+    let count = 0, extra = 0, drawn = false
+    for (let i = 0; i < list.length && count <= LAYER_MAX; i++) {
+      const e = list[i], at = count * LAYER_STRIDE
+      if (e.kind === 'projection') { order.fill(0, at, at + LAYER_STRIDE); count++; continue }
+      if (extra >= LAYER_MAX) continue
+      const rec = records.get(e.id)
+      if (rec === undefined) continue
+      // A layer the page drew whose space has no pose this frame, or that is not in its list: the picture goes into
+      // the swapchain, the layer is not shown.
+      const shown = e.listed && e.located
+      if (!shown && !e.redrawn) continue
+      if (e.redrawn) drawn = true
+      order[at] = e.id
+      order[at + 1] = e.viewerSpace ? 1 : 0
+      order[at + 2] = (e.blendTextureSourceAlpha ? FLAG_BLEND : 0) | (e.redrawn ? FLAG_REDRAWN : 0) | (shown ? 0 : FLAG_UNLISTED)
+      const p = e.pose
+      order[at + 3] = p[0]; order[at + 4] = p[1]; order[at + 5] = p[2]; order[at + 6] = p[3]; order[at + 7] = p[4]; order[at + 8] = p[5]; order[at + 9] = p[6]
+      if (rec.kind === KIND_QUAD) { order[at + 10] = e.width; order[at + 11] = e.height; order[at + 12] = 0; order[at + 13] = 0 }   // whole extents already
+      else if (rec.kind === KIND_CYLINDER) { order[at + 10] = e.radius; order[at + 11] = e.centralAngle; order[at + 12] = e.aspectRatio; order[at + 13] = 0 }
+      else { const s = rec.state; order[at + 10] = e.radius; order[at + 11] = e.centralAngle; order[at + 12] = s ? s.upperVerticalAngle : HALF_PI; order[at + 13] = s ? s.lowerVerticalAngle : -HALF_PI }
+      order[at + 14] = LAYOUT[e.layout] | 0
+      order[at + 15] = 0
+      count++; extra++
     }
-    live.clear()
-    sentCount = 0
+    if (extra === 0) count = 0   // the projection layer alone: native's default
+    // Sent when it differs from the last one sent, and always when a layer was drawn (native copies its texture then).
+    let same = !drawn && count === sentCount
+    for (let i = 0, n = count * LAYER_STRIDE; same && i < n; i++) if (order[i] !== sent[i]) same = false
+    if (!same) send(count)
+  }
+  const hooks = { getLayerColorTexture, releaseSwapchain, submitLayers }
+
+  // ---- the binding's side ----------------------------------------------------------------------------------
+  // The init IWER gets: its own clearOnAccess (a framebuffer, three state queries and a clear on the page's context
+  // for every drawn layer, every frame) is off; the clear is native's, one queued command (getLayerColorTexture).
+  const init = (i) => (i && typeof i === 'object' ? { ...i, clearOnAccess: false } : i)
+  function created(layer, pageInit) {
+    const state = layer[P_CONTENT_LAYER], rec = records.get(state.id)
+    if (rec !== undefined) { rec.clear = !pageInit || pageInit.clearOnAccess !== false; rec.state = state }
+    return layer
+  }
+  // XRWebGLBinding.createEquirectLayer. IWER's own create does the work with a kind it does not know: the kind only
+  // names the swapchain's layer for the host and picks the class, which is put right here.
+  function createEquirect(binding, pageInit) {
+    const b = binding[P_WEBGL_BINDING], session = b.session, s = session[P_SESSION]
+    if (s.ended) throw new DOMException('The XRSession of this XRWebGLBinding has already ended.', 'InvalidStateError')
+    if (!s.host) throw new DOMException('Layers need a session driven by the host.', 'NotSupportedError')
+    if (!s.enabledFeatures.includes('layers')) throw new DOMException("createEquirectLayer needs the 'layers' feature.", 'NotSupportedError')
+    if (!host.caps().equirectLayers) throw new DOMException("This system's runtime does not composite equirect layers.", 'NotSupportedError')
+    const layer = s.host.layers.create('equirect', b.context, init(pageInit))
+    Object.setPrototypeOf(layer, XREquirectLayer.prototype)
+    const state = layer[P_CONTENT_LAYER]
+    state.radius = numberOr(pageInit.radius, 0)
+    state.centralAngle = numberOr(pageInit.centralHorizontalAngle, TWO_PI)
+    state.upperVerticalAngle = numberOr(pageInit.upperVerticalAngle, HALF_PI)
+    state.lowerVerticalAngle = numberOr(pageInit.lowerVerticalAngle, -HALF_PI)
+    return created(layer, pageInit)
   }
 
-  g.XREquirectLayer = XREquirectLayer
-  g.XRQuadLayer = XRQuadLayer
-  g.XRCylinderLayer = XRCylinderLayer
-  return { XREquirectLayer, XRQuadLayer, XRCylinderLayer, extend, sync, end }
+  // After each host frame. IWER hands over no list while the session presents through an XRWebGLLayer: a list
+  // native still holds from before goes.
+  function frameDone(session) { if (sentCount > 0 && session.renderState.baseLayer) { order.fill(0); send(0) } }
+  // The session is over: its native layers went with it (__native.xr.end), IWER has marked the page's layer objects
+  // destroyed. The textures' wrappers go, and a new session starts with native's default list.
+  function end() {
+    for (const rec of records.values()) {
+      try { host.releaseTexture(rec.texture) } catch (e) {}
+      try { nx.layerDestroy(rec.id) } catch (e) {}   // nothing left to destroy unless the host ended the session itself
+    }
+    records.clear()
+    if (sentCount > 0) { order.fill(0); send(0) }
+  }
+
+  return { hooks, create, init, created, createEquirect, frameDone, end }
 }

@@ -56,6 +56,10 @@ development and experiments; the Quest is the main target, and the Steam Frame r
   - **A space shared by the headsets in a room:** Quest Browser's experimental `shared` feature and reference
     space, with its `UUId` (opt-in, `xr.sharedSpaces`; see [Shared spaces](#shared-spaces)).
   - **Layers:** projection layers (`XRWebGLBinding`, texture arrays for multiview), and `XRWebGLLayer` with 4x MSAA.
+    With `xr.layers`, WebXR Layers' quad, cylinder and equirect layers as the runtime's own compositor layers
+    (`createQuadLayer`, `createCylinderLayer`, `createEquirectLayer`, `getSubImage`): sampled once at the display's
+    resolution and re-projected at the display's rate whatever the page's frame rate, under or over the projection
+    layer in the order of `renderState.layers`.
   - **Input:** Touch controllers with gamepads and haptics, hand tracking with 25 joints, the hand's menu gesture;
     the input profile names the page sees are configurable (`xr.controllerProfiles`).
   - **Controller models:** with `xr.renderModels`, the runtime's own (`XR_EXT_render_model`) as
@@ -396,6 +400,7 @@ leaves one off carries none of its native code or permissions, and its page does
 | `xr.controllerProfiles` | Touch's | the WebXR input profiles the page sees for the controllers, most specific first |
 | `xr.sharedSpaces` | `false` | the `shared` feature and reference space: asks the runtime for colocation discovery and anchor sharing, and adds their two permissions to the manifest ([Shared spaces](#shared-spaces)) |
 | `xr.renderModels` | `false` | the runtime's own controller models (`XR_EXT_render_model`) as `XRFrame.getRenderModel(inputSource)` |
+| `xr.layers` | `false` | WebXR Layers' quad, cylinder and equirect layers as OpenXR compositor layers (cylinder and equirect where the runtime lists `XR_KHR_composition_layer_cylinder` / `_equirect2`). Off: `createQuadLayer` and `createCylinderLayer` throw `NotSupportedError` (three.js then draws its layers into the eye buffer) and there is no `createEquirectLayer`. `adb shell setprop debug.webxr.layers 1` (or `0`) overrides it |
 | `xr.srgbSwapchain` | `false` | an sRGB swapchain with alpha, drawn through RGBA8 texture views (runtimes with no RGBA8 swapchain and GL without `EXT_sRGB_write_control`) |
 | `xr.clearFrame` | `true` | clear the page's layer before each frame, as a browser does (one queued GL op per framebuffer): an `XRWebGLLayer`, and every framebuffer a projection layer's `colorTexture` is attached to (its depth too). three.js with depth sensing and Wonderland count on it. `false` opts out |
 | `xr.perf` | | CPU/GPU performance levels (`XR_EXT_performance_settings`): `{ enabled, start, adaptive, … }` |

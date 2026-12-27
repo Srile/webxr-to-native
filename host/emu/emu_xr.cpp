@@ -123,8 +123,8 @@ bool OpenXrDevice::requestRefreshRate(float hz) { return std::fabs(hz - rate_) <
 bool OpenXrDevice::setFoveation(float) { return false; }
 // Compositor layers beside the projection layer: none here (the page keeps its own fallback).
 bool OpenXrDevice::auxSupported(int) const { return false; }
-int OpenXrDevice::createAuxLayer(int, int, int, bool) { return 0; }
-uint32_t OpenXrDevice::acquireAuxImage(int) { return 0; }
+int OpenXrDevice::createAuxLayer(const AuxLayerDesc&, uint32_t*) { return 0; }
+void OpenXrDevice::clearAuxLayer(int) {}
 void OpenXrDevice::destroyAuxLayer(int) {}
 void OpenXrDevice::setAuxOrder(const float*, int) {}
 void OpenXrDevice::destroyAuxLayers() {}

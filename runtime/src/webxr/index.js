@@ -7,8 +7,8 @@
 //
 // What the host adds on top of IWER:
 // - XRWebGLLayer: 4x multisampled, sRGB-correct on the Quest compositor, the host's depth texture (layer-target.js)
-// - XRWebGLBinding: projection layers with the host's depth texture and one view (the Vision Pro), and WebXR Layers'
-//   equirect, quad and cylinder layers where the runtime composites them (layers.js)
+// - XRWebGLBinding: projection layers with the host's depth texture and one view (the Vision Pro); with host.json
+//   xr.layers the native side of IWER's quad and cylinder layers, and equirect layers (layers.js)
 // - XRSession.initiateRoomCapture (Meta's room setup, XR_FB_scene_capture)
 // - anchors backed by the runtime's spatial anchors, Quest Browser's persistent anchors and its experimental
 //   `shared` reference space (anchors.js)
@@ -28,7 +28,7 @@ import { SceneSource } from './scene.js'
 import { AnchorBridge, XRSharedReferenceSpace, installAnchors } from './anchors.js'
 import { installRenderModels } from './render-models.js'
 import { HostLayerTarget } from './layer-target.js'
-import { installLayers } from './layers.js'
+import { installLayers, XREquirectLayer } from './layers.js'
 
 const BASE_FEATURES = ['viewer', 'local', 'local-floor', 'bounded-floor', 'layers', 'hand-tracking',
   'high-fixed-foveation-level', 'medium-fixed-foveation-level', 'low-fixed-foveation-level']  // Quest Browser: initial fixedFoveation
@@ -67,7 +67,6 @@ export function install(g) {
   let opaque = undefined       // the projection layers' colorTexture: one object per session
   let frameRec = null          // native's frame record (one array, rewritten in place)
   let frameId = 0
-  let inFrame = false          // device.runHostFrame is running (the page's XR callbacks)
   let sceneGen = -1
   let webglLayerSrgb = false   // true while an XRWebGLLayer constructs: its swapchain is asked for sRGB
   let platformEnded = false    // the person left (vision: the immersive space closed): no automatic re-entry
@@ -94,6 +93,7 @@ export function install(g) {
 
   const backend = {
     beginSwapchain(o) {
+      if (o.layer) return layers.create(o)   // a quad, cylinder or equirect layer's own (layers.js)
       if (!nx || typeof nx.begin !== 'function') return null
       const cfg = config()
       const opts = { arraySize: o.arraySize, scale: o.scale, format: o.format }
@@ -230,15 +230,29 @@ export function install(g) {
       }
       return layer
     }
+    // IWER's quad and cylinder layers, cleared on access by native instead of through the page's context (layers.js).
+    // Without host.json xr.layers they throw NotSupportedError, as IWER has it for a host that presents none.
+    createQuadLayer(init) { return layers.created(super.createQuadLayer(layers.init(init)), init) }
+    createCylinderLayer(init) { return layers.created(super.createCylinderLayer(layers.init(init)), init) }
   }
 
-  // Compositor layers beside the projection layer (layers.js), for the kinds this system's runtime composites.
+  // Compositor layers beside the projection layer (layers.js; host.json xr.layers): the native side of IWER's
+  // content layers, and equirect layers. Where native offers them (caps().quadLayers: a quad layer is core OpenXR)
+  // the backend gets IWER's layer hooks and the binding createEquirectLayer; nowhere else, so a page's feature test
+  // ('createEquirectLayer' in XRWebGLBinding.prototype) and createQuadLayer's NotSupportedError stay as they were.
   const layers = installLayers(g, {
-    nx, wrapTexture, log,
+    nx, caps, wrapTexture, log,
     releaseTexture(tex) { const gl = typeof g.__hostGL === 'function' ? g.__hostGL() : null; if (gl && typeof gl._release === 'function' && tex && tex._name) gl._release('texture', tex) },
-    frameId: () => frameId, inFrame: () => inFrame,
+    frameId: () => frameId,
+    // a layer before any projection layer (a loading picture): XR frames drive the window's rAF from here on
+    firstLayer() { if (typeof g.__hostSuspendFlatFrames === 'function') { try { g.__hostSuspendFlatFrames() } catch (e) { log(3, '__hostSuspendFlatFrames failed: ' + e) } } },
   })
-  const exposeLayers = () => { try { layers.extend(XRWebGLBinding, caps()) } catch (e) { log(2, 'xr layers: ' + e) } }
+  const exposeLayers = () => {
+    if (backend.getLayerColorTexture || !nx || typeof nx.layerCreate !== 'function' || typeof nx.setLayers !== 'function' || !caps().quadLayers) return
+    Object.assign(backend, layers.hooks)
+    Object.defineProperty(XRWebGLBinding.prototype, 'createEquirectLayer', { value: function createEquirectLayer(init) { return layers.createEquirect(this, init) }, writable: true, configurable: true, enumerable: false })
+    g.XREquirectLayer = XREquirectLayer
+  }
   exposeLayers()
 
   // the page sees the standard names (the bundler renames classes that shadow an import)
@@ -390,10 +404,8 @@ export function install(g) {
         if (config().clearFrame !== false) { try { opaque._ctx._clearOpaque(opaque, 0) } catch (e) { log(3, 'opaque texture clear: ' + (e && e.stack || e)) } }
       }
     }
-    inFrame = true
-    try { device.runHostFrame(hostFrame) } finally { inFrame = false }
-    // the page's layer order and each layer's pose, as they stand after its callbacks, for this frame's submit
-    if (active === session) layers.sync(session)
+    device.runHostFrame(hostFrame)
+    if (active === session) layers.frameDone(session)
     const rs = session.renderState
     if ((rs.depthNear !== depthNear || rs.depthFar !== depthFar) && nx && typeof nx.setDepthRange === 'function') {
       depthNear = rs.depthNear; depthFar = rs.depthFar
