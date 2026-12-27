@@ -7,6 +7,19 @@ export function install(g) {
   const appId = g.__native.config?.app?.metaAppId
   const ready = appId ? P.init(String(appId)).then(() => true, (e) => { g.__native.log(3, `horizon init failed: ${e?.message ?? e}`); return false }) : Promise.resolve(false)
   const after = (f) => ready.then(ok => ok ? f() : Promise.reject(new Error('horizon not initialised')))
+  // The platform client core's status → the code Meta's SDKs hand an app (core-kotlin 0.2.2: MessageUtils,
+  // HzAPIStatusCode.fromStatusCode; the enum a module's SDK publishes, RateAndReviewStatusCode): 0 success, 1 internal
+  // error, 2 not initialised, 3 not entitled, 4 rate limit, 5 forbidden, 6 no network, and a provider's own code
+  // (1001 unknown, 1002 feature not enabled, 1003 not supported, 1004 initialisation failed, 1005 Graph API error),
+  // which comes as status 10 with the code in the message. An error's message is JSON: { error: { code, message } },
+  // also inside the text of the exception a refused connection throws (then with the core's status as its code).
+  const CORE_STATUS = { 0: 0, 2: 2, 11: 3, 9: 4, 15: 5, 18: 6 }
+  const platformError = (text) => { try { const e = JSON.parse(text.slice(text.indexOf('{')))?.error; return e && typeof e === 'object' ? e : null } catch { return null } }
+  const reviewAnswer = (status, text) => {
+    const error = status === 0 ? null : platformError(String(text ?? ''))
+    const code = status === 10 && Number.isInteger(error?.code) ? error.code : CORE_STATUS[status] ?? 1
+    return { ok: code === 0, code, message: typeof error?.message === 'string' ? error.message : String(text ?? '') }
+  }
   const horizon = Object.freeze({
     ready,
     // A failed init counts as a failed check (Meta's rule), so entitled() is false rather than rejected.
@@ -36,6 +49,18 @@ export function install(g) {
         clear: () => after(() => P.inviteClear()),
         arrival: () => after(() => P.inviteArrival()).catch(() => null),
       }),
+    } : {}),
+    // Meta's Rate and Review (host.json platform.rateAndReview): asks the store for its own rating dialog, over the
+    // game. Resolves { ok, code, message } and never rejects. ok: the store TOOK the request, which is all it tells an
+    // app; whether the dialog shows is the store's decision (not within 90 days of the last one, enough play time, a
+    // bought copy from the Production channel...). code: the status as Meta's SDKs give it (reviewAnswer), -1 where
+    // there was nothing to ask. The request is Horizon OS's platform client core's, not the C API's the natives above
+    // call (host/platform/horizon_core.cpp), and the one request of its kind a page can make: the native takes no
+    // argument. Connected at the first call, so a game that never asks pays nothing at launch.
+    ...(typeof P.rateAndReview === 'function' ? {
+      rateAndReview: () => new Promise((yes) => yes(P.rateAndReview())).then(
+        (a) => reviewAnswer(Number(a?.code), a?.message),
+        (e) => { const text = String(e?.message ?? e), refusal = platformError(text); return Number.isInteger(refusal?.code) ? reviewAnswer(refusal.code, text) : { ok: false, code: -1, message: text } }),
     } : {}),
     achievements: Object.freeze({ unlock: (k) => after(() => P.achUnlock(String(k))), add: (k, n = 1) => after(() => P.achAdd(String(k), n)), bits: (k, b) => after(() => P.achBits(String(k), String(b))), all: () => after(() => P.achAll()) }),
   })
