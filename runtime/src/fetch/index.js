@@ -163,8 +163,21 @@ export class Request extends Body {
     this.url = isReq ? input.url : new URL(String(input), baseURL()).href
     this.method = String(init.method ?? (isReq ? input.method : 'GET')).toUpperCase(); this.headers = new Headers(init.headers ?? (isReq ? input.headers : undefined))
     this.mode = init.mode ?? 'cors'; this.credentials = init.credentials ?? 'same-origin'; this.cache = init.cache ?? 'default'; this.redirect = init.redirect ?? 'follow'; this.referrer = 'about:client'; this.integrity = init.integrity ?? ''; this.keepalive = !!init.keepalive; this.signal = init.signal ?? (isReq ? input.signal : null) ?? new AbortController().signal; this.destination = ''
-    this._initBody(init.body ?? (isReq ? input._body : null)); if (this._ctype && !this.headers.has('content-type')) this.headers.set('content-type', this._ctype) }
-  clone() { return new Request(this, { body: this._body }) }
+    // Without a body of its own the new Request takes the input's over, bytes or stream, and the input counts as
+    // used from then on (Fetch: its body is handed on); an input whose body was read already cannot give one.
+    let body = init.body
+    if (body == null && isReq && (input._body != null || input._stream)) {
+      if (input._bodyUsed || input._stream?.locked) throw new TypeError('Request: the body of the input Request was used already')
+      body = input._stream ?? input._body; input._bodyUsed = true
+    }
+    this._initBody(body); if (this._ctype && !this.headers.has('content-type')) this.headers.set('content-type', this._ctype) }
+  // A stream body is teed: one branch stays here, the clone reads the other.
+  clone() {
+    if (this._bodyUsed || this._stream?.locked) throw new TypeError('Request.clone: the body was used already')
+    let body = this._body
+    if (this._stream) { const [mine, theirs] = this._stream.tee(); this._stream = mine; body = theirs }
+    return new Request(this, { body })
+  }
 }
 export class Response extends Body {
   constructor(body = null, init = {}) { super(); this.status = init.status ?? 200; this.statusText = init.statusText ?? ''; this.headers = new Headers(init.headers); this.type = init.type ?? 'basic'; this.url = init.url ?? ''; this.redirected = false
@@ -195,9 +208,11 @@ export function installFetch(g) {
   // fetched from web.origin over the network (it must be in network.allow).
   const remote = (Array.isArray(n.config?.web?.remote) ? n.config.web.remote : []).filter((p) => typeof p === 'string' && p.startsWith('/'))
   const packed = (url, origin) => !remote.length || !remote.some((p) => url.slice(origin.length).startsWith(p))
-  g.fetch = function fetch(input, init = {}) {
-    const req = input instanceof Request && (!init || Object.keys(init).length === 0) ? input : new Request(input, init)
+  g.fetch = function fetch(input, init) {
     return new Promise((resolve, reject) => {
+      // A Request passed with an init is wrapped in a new one that carries the init's signal and headers (and takes the
+      // body over); built in here, what the constructor throws (a bad URL, a body used already) rejects the promise.
+      const req = input instanceof Request && (!init || Object.keys(init).length === 0) ? input : new Request(input, init ?? undefined)
       const signal = req.signal
       const abortReason = () => signal?.reason !== undefined ? signal.reason : abortError()
       if (signal?.aborted) return reject(abortReason())
