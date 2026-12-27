@@ -110,11 +110,17 @@ extern PixelStore g_pixelStore;
 // swapchain image, so the page is given kXrImage as the colour texture's name. The GL thread resolves it to the
 // acquired image wherever it is attached (xrTex) and, after every acquire, re-attaches the new image in each
 // framebuffer that holds it (xrImageAcquired), so a page that attaches once and keeps the framebuffer works too.
+// The list follows the runtime's records (runtime/src/webgl/context.js _beforeAttach, deleteFramebuffer): a point
+// the page emptied keeps its entry (the next image goes there again), one the page gave another texture or a
+// renderbuffer loses it (dropXrAttach), and so does a deleted framebuffer, whose name the next one may get
+// (dropXrFramebuffer).
 constexpr uint32_t kXrImage = 0x7FFF0001u;
 extern uint32_t g_xrImage;  // GL thread only
 void noteXrAttach(GLenum target, GLenum attachment, int kind, GLint a, GLint b, GLint c, GLint d);
+void dropXrAttach(GLenum target, GLenum attachment);
+void dropXrFramebuffer(GLuint fbo);
 inline GLuint xrTex(GLuint tex, GLenum target, GLenum attachment, int kind, GLint a, GLint b = 0, GLint c = 0, GLint d = 0) {
-  if (tex != kXrImage) return tex;
+  if (tex != kXrImage) { if (tex) dropXrAttach(target, attachment); return tex; }
   noteXrAttach(target, attachment, kind, a, b, c, d);
   return g_xrImage;
 }

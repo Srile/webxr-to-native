@@ -45,6 +45,14 @@ void noteXrAttach(GLenum target, GLenum attachment, int kind, GLint a, GLint b, 
   for (auto& x : g_xrAttach) if (x.fbo == (GLuint)fbo && x.attachment == attachment) { x = {(GLuint)fbo, target, attachment, kind, a, b, c, d}; return; }
   g_xrAttach.push_back({(GLuint)fbo, target, attachment, kind, a, b, c, d});
 }
+void dropXrAttach(GLenum target, GLenum attachment) {
+  if (g_xrAttach.empty()) return;  // always, unless frames are pipelined and the page holds the image somewhere
+  GLint fbo = 0; glGetIntegerv(target == GL_READ_FRAMEBUFFER ? GL_READ_FRAMEBUFFER_BINDING : GL_DRAW_FRAMEBUFFER_BINDING, &fbo);
+  for (auto& x : g_xrAttach) if (x.fbo == (GLuint)fbo && x.attachment == attachment) { x = g_xrAttach.back(); g_xrAttach.pop_back(); return; }
+}
+void dropXrFramebuffer(GLuint fbo) {
+  for (size_t i = g_xrAttach.size(); i-- > 0;) if (g_xrAttach[i].fbo == fbo) { g_xrAttach[i] = g_xrAttach.back(); g_xrAttach.pop_back(); }
+}
 void xrImageAcquired(GLuint image) {
   if (image == g_xrImage) return;
   g_xrImage = image;
