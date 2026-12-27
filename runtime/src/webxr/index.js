@@ -62,6 +62,11 @@ export function install(g) {
   // --- the session's host-side state ------------------------------------------------------------------------
   let active = null            // the running XRSession
   let swap = null              // its native begin() answer: width, height, arraySize, format, depthTexture, viewCount, …
+  let projLayers = []          // active XRProjectionLayers whose subImage viewports track dynamic scale
+  let dynW = 0, dynH = 0       // last applied dynamic viewport extent (0 = full 1.0x)
+  const hostPerf = (g.__hostXrPerf && typeof g.__hostXrPerf === 'object') ? g.__hostXrPerf : (g.__hostXrPerf = {
+    available: false, appGpuTimeMs: -1, appCpuTimeMs: -1, gpuUtilPct: -1, scale: 1, renderW: 0, renderH: 0,
+  })
   let opaque = undefined       // the projection layers' colorTexture: one object per session
   let frameRec = null          // native's frame record (one array, rewritten in place)
   let frameId = 0
@@ -225,6 +230,8 @@ export function install(g) {
           Object.defineProperty(layer, 'ignoreDepthValues', { configurable: true, get() { return false } })
         }
       }
+      projLayers.push(layer)
+      if (dynW > 0 && dynH > 0) applyProjViewport(layer, dynW, dynH)
       return layer
     }
   }
@@ -327,7 +334,13 @@ export function install(g) {
     const st = nativeState()
     if (st && !st.visible) device.dispatchHostEvent({ type: 'visibilitychange', visible: false, focused: false })
     session.addEventListener('end', () => {
-      if (active === session) active = null
+      if (active === session) {
+        active = null
+        projLayers = []; dynW = 0; dynH = 0
+        hostPerf.available = false; hostPerf.appGpuTimeMs = -1; hostPerf.appCpuTimeMs = -1; hostPerf.gpuUtilPct = -1; hostPerf.scale = 1; hostPerf.renderW = 0; hostPerf.renderH = 0
+        const glEnd = typeof g.__hostGL === 'function' ? g.__hostGL() : null
+        if (glEnd && typeof glEnd._setXrDynamicRect === 'function') glEnd._setXrDynamicRect(0, 0, 0)
+      }
       swap = null
       opaque = undefined
       input.reset()
@@ -340,6 +353,21 @@ export function install(g) {
       }
     }, { once: true })
     return session
+  }
+
+  function applyProjViewport(layer, rw, rh) {
+    const p = layer && layer[P_PROJECTION_LAYER]
+    if (!p || !p.subImages || !swap) return
+    const eyeW = swap.arraySize > 1 ? swap.width : (swap.width / 2) | 0
+    const sbs = p.textureType !== 'texture-array' && swap.viewCount !== 1
+    for (let i = 0; i < p.subImages.length; i++) {
+      const vp = p.subImages[i] && p.subImages[i].viewport && p.subImages[i].viewport[P_VIEWPORT]
+      if (!vp) continue
+      vp.x = sbs && i === 1 ? eyeW : 0
+      vp.y = 0
+      vp.width = rw
+      vp.height = rh
+    }
   }
 
   // --- native → IWER ----------------------------------------------------------------------------------------
@@ -369,6 +397,33 @@ export function install(g) {
     const gl = typeof g.__hostGL === 'function' ? g.__hostGL() : null
     if (gl && gl.__hostXrFrameStart) gl.__hostXrFrameStart()
     if (session.visibilityState !== 'hidden') {
+      if (swap) {
+        const eyeW = swap.arraySize > 1 ? swap.width : (swap.width / 2) | 0
+        const eyeH = swap.height
+        const reqW = f.length > F.RENDER_W ? (f[F.RENDER_W] | 0) : 0
+        const reqH = f.length > F.RENDER_H ? (f[F.RENDER_H] | 0) : 0
+        const rw = (reqW > 0 && reqW < eyeW) ? reqW : eyeW
+        const rh = (reqH > 0 && reqH < eyeH) ? reqH : eyeH
+        const scaled = rw < eyeW || rh < eyeH
+        const nextDynW = scaled ? rw : 0, nextDynH = scaled ? rh : 0
+        if (nextDynW !== dynW || nextDynH !== dynH) {
+          dynW = nextDynW; dynH = nextDynH
+          for (let i = 0; i < projLayers.length; i++) applyProjViewport(projLayers[i], rw, rh)
+        }
+        if (gl && typeof gl._setXrDynamicRect === 'function') {
+          gl._setXrDynamicRect(scaled ? rw : 0, scaled ? rh : 0, swap.arraySize > 1 ? 0 : eyeW)
+        }
+        hostPerf.renderW = rw
+        hostPerf.renderH = rh
+        hostPerf.scale = eyeW > 0 ? Math.round((rw * 1000) / eyeW) / 1000 : 1
+      }
+      const gpuMs = f.length > F.APP_GPU_MS ? f[F.APP_GPU_MS] : -1
+      const cpuMs = f.length > F.APP_CPU_MS ? f[F.APP_CPU_MS] : -1
+      const gpuUtil = f.length > F.GPU_UTIL ? f[F.GPU_UTIL] : -1
+      hostPerf.appGpuTimeMs = gpuMs
+      hostPerf.appCpuTimeMs = cpuMs
+      hostPerf.gpuUtilPct = gpuUtil
+      hostPerf.available = gpuMs >= 0 || cpuMs >= 0
       // the projection layers' colorTexture now names this frame's image wherever the page attached it
       if (opaque !== undefined && opaque._ctx) {
         try { opaque._ctx._reattachOpaque(opaque) } catch (e) { log(3, 'opaque texture reattach: ' + (e && e.stack || e)) }
@@ -377,6 +432,11 @@ export function install(g) {
       }
     }
     device.runHostFrame(hostFrame)
+    // Discard projection-layer depth/stencil attachments before xrEndFrame so Adreno skips GMEM->DRAM tile stores
+    // (colour stays intact; skipped when xr.invalidate is false or the host reads depth, e.g. Vision Pro).
+    if (hostFrame.shouldRender && hostFrame.colorTexture && opaque !== undefined && opaque._ctx && typeof opaque._ctx._invalidateOpaqueDepth === 'function' && config().invalidate !== false && !(swap && swap.depthTexture > 0)) {
+      try { opaque._ctx._invalidateOpaqueDepth(opaque) } catch (e) { log(3, 'opaque depth invalidate: ' + (e && e.stack || e)) }
+    }
     const rs = session.renderState
     if ((rs.depthNear !== depthNear || rs.depthFar !== depthFar) && nx && typeof nx.setDepthRange === 'function') {
       depthNear = rs.depthNear; depthFar = rs.depthFar

@@ -54,7 +54,7 @@ static Host* g_pipeHost = nullptr;
 static XrFrameInfo g_glFrame;
 static bool g_glBegun = false;
 enum : uint32_t { kOpXrBegin = 40, kOpXrEnd = 41 };
-struct PipeEnd { XrTime displayTime; uint32_t shouldRender; uint32_t pad; XrPosef pose[2]; XrFovf fov[2]; };
+struct PipeEnd { XrTime displayTime; uint32_t shouldRender; int32_t renderW; int32_t renderH; uint32_t pad; XrPosef pose[2]; XrFovf fov[2]; };
 constexpr uint32_t kPipeEndWords = (uint32_t)((sizeof(PipeEnd) + 3) / 4);
 
 Host::Host(android_app* app) : app_(app) {}
@@ -96,7 +96,35 @@ bool Host::startXrInstance() {
     std::string lvl = p.s("start", "sustained_high");
     pc.startLevel = lvl == "boost" ? XR_PERF_SETTINGS_LEVEL_BOOST_EXT : lvl == "sustained_low" ? XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT : lvl == "power_savings" ? XR_PERF_SETTINGS_LEVEL_POWER_SAVINGS_EXT : XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT;
     pc.enabled = p.bo("enabled", true); pc.adaptive = p.bo("adaptive", true);
-    pc.window = std::max(10, (int)p.n("window", 90)); pc.missRatio = (float)p.n("missRatio", 0.05); pc.stableWindows = std::max(1, (int)p.n("stableWindows", 5));
+    pc.window = std::max(10, (int)p.n("window", 90)); pc.missRatio = (float)p.n("missRatio", 0.05);
+    pc.stableMissRatio = (float)p.n("stableMissRatio", 0.012);
+    pc.stableWindows = std::max(1, (int)p.n("stableWindows", 20));
+    pc.backoffStep = std::max(0, (int)p.n("backoffStep", 10));
+    pc.maxStableWindows = std::max(pc.stableWindows, (int)p.n("maxStableWindows", 60));
+    pc.relockWindows = std::max(0, (int)p.n("relockWindows", 3));
+    pc.boostGpu = p.bo("boostGpu", true);
+    const Json& ds = p.at("dynamicScale");
+    if (!ds.isNull()) {
+      pc.dynamicScale.enabled = ds.bo("enabled", false);
+      pc.dynamicScale.missRatio = (float)ds.n("missRatio", 0.15);
+      pc.dynamicScale.downWindows = std::max(1, (int)ds.n("downWindows", 3));
+      pc.dynamicScale.upWindows = std::max(1, (int)ds.n("upWindows", 15));
+      pc.dynamicScale.backoffStep = std::max(0, (int)ds.n("backoffStep", 10));
+      pc.dynamicScale.maxUpWindows = std::max(pc.dynamicScale.upWindows, (int)ds.n("maxUpWindows", 45));
+      pc.dynamicScale.align = std::max(1, (int)ds.n("align", 16));
+      pc.dynamicScale.forceScale = (float)ds.n("forceScale", 1.0);
+      pc.dynamicScale.gpuBudgetRatio = (float)ds.n("gpuBudgetRatio", 0.85);
+      pc.dynamicScale.gpuRecoverRatio = (float)ds.n("gpuRecoverRatio", 0.70);
+      pc.dynamicScale.sharpen = host::parseSharpenMode(ds.s("sharpen", "scaled"));
+      const Json* steps = ds.get("steps");
+      if (steps && steps->type == Json::Array && !steps->arr.empty()) {
+        pc.dynamicScale.steps.clear();
+        for (const auto& el : steps->arr) if (el.type == Json::Number) pc.dynamicScale.steps.push_back((float)el.num);
+      }
+    }
+    { char v[PROP_VALUE_MAX] = {}; if (__system_property_get("debug.webxr.scale", v) > 0 && v[0]) { float sc = (float)std::atof(v); if (sc >= 0.5f && sc <= 1.0f) { pc.dynamicScale.forceScale = sc; HOST_LOGI("perf: dynamicScale forceScale %.2f (debug.webxr.scale)", sc); } } }
+    { const Json& ls = x.at("layerSettings"); if (!ls.isNull() && !ds.get("sharpen")) pc.dynamicScale.sharpen = host::parseSharpenMode(ls.s("sharpen", "scaled")); }
+    { char v[PROP_VALUE_MAX] = {}; if (__system_property_get("debug.webxr.sharpen", v) > 0 && v[0]) { pc.dynamicScale.sharpen = host::parseSharpenMode(v); HOST_LOGI("layerSettings: sharpen=%s (debug.webxr.sharpen)", host::sharpenModeName(pc.dynamicScale.sharpen)); } }
     xr_.setPerfConfig(pc);
     xr_.setFoveationDynamic(x.bo("foveationDynamic", false));
     invalidateAcquire_ = x.bo("invalidate", true);
@@ -455,7 +483,7 @@ uint32_t Host::opXrEnd(const uint32_t* c) {  // [op, PipeEnd]
   Host* h = g_pipeHost;
   PipeEnd e; memcpy(&e, c + 1, sizeof e);
   if (g_glBegun) {
-    g_glFrame.displayTime = e.displayTime;
+    g_glFrame.displayTime = e.displayTime; g_glFrame.renderW = e.renderW; g_glFrame.renderH = e.renderH;
     for (int i = 0; i < 2; ++i) { g_glFrame.viewPose[i] = e.pose[i]; g_glFrame.viewFov[i] = e.fov[i]; }
     submitKeepingPageFb([&] { h->xr_.endFrame(g_glFrame, g_glFrame.shouldRender); });
   }
@@ -488,7 +516,7 @@ void Host::xrTickPipelined() {
   if (jsUp_) engine_.run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) { xrDispatchFrame(iso, ctx, f, xr_.baseIsFloor()); });
   const double t1 = loop_.now(); jsMs_ += t1 - t0;
   if (f.shouldRender && !shots_.empty()) captureShots(&g_glFrame);  // a sync: reads the GL thread's frame once it has run
-  PipeEnd e{}; e.displayTime = f.displayTime; e.shouldRender = f.shouldRender;
+  PipeEnd e{}; e.displayTime = f.displayTime; e.shouldRender = f.shouldRender; e.renderW = f.renderW; e.renderH = f.renderH;
   for (int i = 0; i < 2; ++i) { e.pose[i] = f.viewPose[i]; e.fov[i] = f.viewFov[i]; }
   const uint32_t pos = glq::reserve(1 + kPipeEndWords); uint32_t* d = glq::data() + pos;
   d[0] = kOpXrEnd; memcpy(d + 1, &e, sizeof e); glq::commit(pos + 1 + kPipeEndWords);

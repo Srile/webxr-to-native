@@ -80,3 +80,11 @@ export function videoSwitch(cfg, build) {
   const was = existsSync(cache) ? (/HOST_VIDEO:BOOL=(\w+)/.exec(readFileSync(cache, 'utf8'))?.[1] ?? 'OFF') : null
   return { define: `-DHOST_VIDEO=${flag}`, stale: was !== null && was !== flag }
 }
+// Quest 3/3S CPU/GPU level trading (com.oculus.trade_cpu_for_gpu_amount in AndroidManifest.xml):
+// -1 = +1 CPU / -1 GPU (CPU-bound apps), 0 = balanced default, 1 = -1 CPU / +1 GPU (GPU-bound apps).
+export function tradeCpuForGpu(cfg) {
+  const raw = cfg?.xr?.tradeCpuForGpu
+  if (raw === -1 || raw === 0 || raw === 1) return raw
+  if (typeof raw === 'string' && /^-?[01]$/.test(raw.trim())) return Number(raw.trim())
+  return 0
+}

@@ -732,3 +732,74 @@ test('an sRGB XRWebGLLayer framebuffer: GL_FRAMEBUFFER_SRGB_EXT off while it is 
   ctx._srgbSync(other._name)  // a context switch restored another draw binding
   assert.deepEqual(srgb(), ['disable', 'enable', 'disable', 'enable'])
 })
+
+test('_invalidateOpaqueDepth invalidates depth+stencil on the XR eye FBO without touching colour or leaking binding', () => {
+  const { g, gl, ctx } = host()
+  let bound = 0
+  const realBind = gl.bindFramebuffer
+  gl.bindFramebuffer = function (t, name) { bound = name; return realBind.apply(this, arguments) }
+  gl.getParameter = (p) => (p === GL.DRAW_FRAMEBUFFER_BINDING || p === GL.READ_FRAMEBUFFER_BINDING ? bound : 0)
+  const tex = g.__hostOpaqueTexture(() => 7)
+  const eyeFbo = ctx.createFramebuffer()
+  const otherFbo = ctx.createFramebuffer()
+  ctx.bindFramebuffer(ctx.FRAMEBUFFER, eyeFbo)
+  ctx.framebufferTexture2D(ctx.FRAMEBUFFER, ctx.COLOR_ATTACHMENT0, ctx.TEXTURE_2D, tex, 0)
+  ctx.bindFramebuffer(ctx.FRAMEBUFFER, otherFbo)
+  gl.calls.length = 0
+  ctx._invalidateOpaqueDepth(tex)
+  const inv = gl.calls.filter((c) => c[0] === 'invalidateFramebuffer')
+  assert.equal(inv.length, 1, 'invalidates eye FBO once')
+  assert.equal(inv[0][1], GL.DRAW_FRAMEBUFFER)
+  assert.deepEqual(inv[0][2], [GL.DEPTH_ATTACHMENT, GL.STENCIL_ATTACHMENT], 'invalidates depth+stencil only, never colour')
+  assert.equal(bound, otherFbo._name, 'restores previous FBO binding')
+})
+
+test('dynamic XR viewport/scissor clamping bounds XR opaque FBO draws without touching non-XR FBOs', () => {
+  const { gl, ctx, g } = host()
+  let boundDraw = 0
+  const origBind = gl.bindFramebuffer
+  gl.bindFramebuffer = (t, f) => { if (t !== ctx.READ_FRAMEBUFFER) boundDraw = f; return origBind(t, f) }
+  const origGetP = gl.getParameter
+  gl.getParameter = (p) => p === ctx.DRAW_FRAMEBUFFER_BINDING ? boundDraw : origGetP(p)
+  const xrFb = ctx.createFramebuffer(), shadowFb = ctx.createFramebuffer()
+  const opaque = g.__hostOpaqueTexture(() => 777)
+  ctx.bindFramebuffer(ctx.FRAMEBUFFER, xrFb)
+  ctx.framebufferTextureLayer(ctx.FRAMEBUFFER, ctx.COLOR_ATTACHMENT0, opaque, 0, 0)
+
+  // At 1.0x (rect 0,0), viewport/scissor/disable pass through unchanged.
+  gl.calls.length = 0
+  ctx._setXrDynamicRect(0, 0, 0)
+  ctx.viewport(0, 0, 1680, 1760)
+  ctx.disable(ctx.SCISSOR_TEST)
+  assert.deepEqual(gl.calls.filter((c) => c[0] === 'viewport'), [['viewport', 0, 0, 1680, 1760]])
+  assert.deepEqual(gl.calls.filter((c) => c[0] === 'disable'), [['disable', ctx.SCISSOR_TEST]])
+
+  // At 0.8x (1344x1408), XR FBO clamps viewport without forcing GL_SCISSOR_TEST (preserves Adreno UBWC fast-clear & LRZ).
+  gl.calls.length = 0
+  ctx._setXrDynamicRect(1344, 1408, 0)
+  assert.deepEqual(gl.calls.filter((c) => c[0] === 'viewport').at(-1), ['viewport', 0, 0, 1344, 1408])
+  assert.equal(gl.calls.filter((c) => c[0] === 'enable' && c[1] === ctx.SCISSOR_TEST).length, 0)
+
+  // Full viewport call on XR FBO stays clamped; disable(SCISSOR_TEST) passes through for fast glClear.
+  ctx.enable(ctx.SCISSOR_TEST)
+  gl.calls.length = 0
+  ctx.viewport(10, 20, 1680, 1760)
+  ctx.disable(ctx.SCISSOR_TEST)
+  assert.deepEqual(gl.calls.filter((c) => c[0] === 'viewport').at(-1), ['viewport', 10, 20, 1334, 1388])
+  assert.deepEqual(gl.calls.filter((c) => c[0] === 'disable').at(-1), ['disable', ctx.SCISSOR_TEST])
+
+  // When app enables SCISSOR_TEST, scissor box is intersected with (0,0,1344,1408).
+  gl.calls.length = 0
+  ctx.viewport(0, 0, 1680, 1760)
+  ctx.enable(ctx.SCISSOR_TEST)
+  ctx.scissor(100, 100, 1500, 1500)
+  assert.deepEqual(gl.calls.filter((c) => c[0] === 'scissor').at(-1), ['scissor', 100, 100, 1244, 1308])
+
+  // Switching to a non-XR FBO (e.g. shadow map) restores app's unclamped viewport and scissor.
+  gl.calls.length = 0
+  ctx.bindFramebuffer(ctx.FRAMEBUFFER, shadowFb)
+  assert.deepEqual(gl.calls.filter((c) => c[0] === 'viewport').at(-1), ['viewport', 0, 0, 1680, 1760])
+  assert.deepEqual(gl.calls.filter((c) => c[0] === 'scissor').at(-1), ['scissor', 100, 100, 1500, 1500])
+  ctx.viewport(0, 0, 2048, 2048)
+  assert.deepEqual(gl.calls.filter((c) => c[0] === 'viewport').at(-1), ['viewport', 0, 0, 2048, 2048])
+})

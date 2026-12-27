@@ -15,7 +15,7 @@ HostServices* g_svc = nullptr;
 v8::Global<v8::Function> g_onFrame, g_onEvent;
 v8::Global<v8::Float64Array> g_frame; v8::Global<v8::Float32Array> g_input;
 double* g_framePtr = nullptr; float* g_inputPtr = nullptr;
-constexpr int FRAME_LEN = 40, HAND_STRIDE = 288, GAZE_LEN = 16, INPUT_LEN = 2 * HAND_STRIDE + GAZE_LEN;  // record.js I.*
+constexpr int FRAME_LEN = 45, HAND_STRIDE = 288, GAZE_LEN = 16, INPUT_LEN = 2 * HAND_STRIDE + GAZE_LEN;  // record.js I.*
 
 void ensureRecords(v8::Isolate* iso) {
   if (!g_frame.IsEmpty()) return;
@@ -211,6 +211,20 @@ void xrState(const v8::FunctionCallbackInfo<v8::Value>& a) {
   bind::setBool(ctx, o, "running", running); bind::setBool(ctx, o, "visible", st == XR_SESSION_STATE_VISIBLE || st == XR_SESSION_STATE_FOCUSED); bind::setBool(ctx, o, "focused", st == XR_SESSION_STATE_FOCUSED);
   bind::setNum(ctx, o, "rate", g_svc->xr ? g_svc->xr->refreshRate() : 0); a.GetReturnValue().Set(o);
 }
+void xrPerfMetrics(const v8::FunctionCallbackInfo<v8::Value>& a) {
+  v8::Isolate* iso = a.GetIsolate(); v8::Local<v8::Context> ctx = iso->GetCurrentContext(); v8::Local<v8::Object> o = v8::Object::New(iso);
+  OpenXrDevice* xr = g_svc->xr;
+  bind::setBool(ctx, o, "available", xr && xr->perfMetricsAvailable());
+  bind::setBool(ctx, o, "active", xr && xr->perfMetricsActive());
+  bind::setNum(ctx, o, "appGpuTimeMs", xr ? xr->appGpuTimeMs() : -1.0);
+  bind::setNum(ctx, o, "appCpuTimeMs", xr ? xr->appCpuTimeMs() : -1.0);
+  bind::setNum(ctx, o, "gpuUtilPct", xr ? xr->gpuUtilPct() : -1.0);
+  bind::setNum(ctx, o, "scale", xr ? xr->currentDynamicScale() : 1.0);
+  bind::setBool(ctx, o, "boosted", xr && xr->perfBoosted());
+  bind::setBool(ctx, o, "layerSettingsAvailable", xr && xr->layerSettingsAvailable());
+  bind::setBool(ctx, o, "sharpenActive", xr && xr->layerSettingsActive());
+  a.GetReturnValue().Set(o);
+}
 }  // namespace
 
 void installXr(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, HostServices& svc) {
@@ -227,6 +241,7 @@ void installXr(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, HostSer
   bind::fn(ctx, xr, "anchorsPersisted", xrAnchorsPersisted); bind::fn(ctx, xr, "anchorsEnd", xrAnchorsEnd); bind::fn(ctx, xr, "anchorPoses", xrAnchorPoses);
   bind::fn(ctx, xr, "sharedStart", xrSharedStart); bind::fn(ctx, xr, "sharedStop", xrSharedStop); bind::fn(ctx, xr, "sharedUuid", xrSharedUuid);
   bind::fn(ctx, xr, "scenePermission", xrScenePermission); bind::fn(ctx, xr, "requestScenePermission", xrRequestScenePermission);
+  bind::fn(ctx, xr, "perfMetrics", xrPerfMetrics);
   // The saved anchors' UUIDs are the app's own list, beside its other files.
   if (svc.xr && !svc.filesDir.empty()) svc.xr->anchors().setIndexPath(svc.filesDir + "/xr-anchors.txt");
 }
@@ -240,6 +255,8 @@ void xrDispatchFrame(v8::Isolate* iso, v8::Local<v8::Context> ctx, const XrFrame
   for (int v = 0; v < 2; ++v) { const auto& vw = f.views[v]; double* o = r + 8 + v * 11; for (int i = 0; i < 3; ++i) o[i] = vw.pos[i]; for (int i = 0; i < 4; ++i) o[3 + i] = vw.quat[i]; o[7] = vw.fovL; o[8] = vw.fovR; o[9] = vw.fovU; o[10] = vw.fovD; }
   for (int i = 0; i < 3; ++i) r[30 + i] = f.localInBasePos[i]; for (int i = 0; i < 4; ++i) r[33 + i] = f.localInBaseQuat[i];
   r[37] = g_svc->xr ? g_svc->xr->refreshRate() : 0; r[38] = baseIsStage ? 1 : 0; r[39] = f.sceneGeneration;
+  r[40] = f.renderW; r[41] = f.renderH;
+  r[42] = f.appGpuTimeMs; r[43] = f.appCpuTimeMs; r[44] = f.gpuUtilPct;
   for (int h = 0; h < 2; ++h) {
     const XrHandState& hs = f.input.hand[h]; float* o = g_inputPtr + h * HAND_STRIDE;
     o[0] = hs.active; o[1] = hs.handTracked; o[2] = hs.grip.valid; for (int i = 0; i < 3; ++i) o[3 + i] = hs.grip.pos[i]; for (int i = 0; i < 4; ++i) o[6 + i] = hs.grip.quat[i];

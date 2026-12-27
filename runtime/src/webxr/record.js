@@ -3,7 +3,7 @@
 // side writes against these numbers. The host owns both arrays and rewrites
 // them in place; nothing here copies them.
 
-// Frame record: Float64Array(40).
+// Frame record: Float64Array(45).
 export const F = Object.freeze({
   TIME: 0,           // displayTime, loop-clock ms
   SHOULD_RENDER: 1,  // 0/1
@@ -18,7 +18,12 @@ export const F = Object.freeze({
   RATE: 37,
   BASE_KIND: 38,     // 1 = stage (floor level), 0 = local
   SCENE_GEN: 39,     // scene entity list generation (changes → refetch __native.xr.sceneEntities())
-  LENGTH: 40,
+  RENDER_W: 40,      // active per-eye subImage.imageRect width (dynamic scale <= eye width)
+  RENDER_H: 41,      // active per-eye subImage.imageRect height (dynamic scale <= swapchain height)
+  APP_GPU_MS: 42,    // XR_META_performance_metrics app/gpu_frametime (< 0 when unavailable)
+  APP_CPU_MS: 43,    // XR_META_performance_metrics app/cpu_frametime (< 0 when unavailable)
+  GPU_UTIL: 44,      // XR_META_performance_metrics device/gpu_utilization (< 0 when unavailable)
+  LENGTH: 45,
 })
 
 // Scene pose record: Float32Array(128 × 8), one block per listed plane / mesh

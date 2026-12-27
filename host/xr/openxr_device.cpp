@@ -71,6 +71,8 @@ bool OpenXrDevice::createInstance(android_app* app) {
   bool fovCfg = false; opt(XR_FB_FOVEATION_CONFIGURATION_EXTENSION_NAME, fovCfg);
   opt(XR_FB_SWAPCHAIN_UPDATE_STATE_EXTENSION_NAME, extSwapUpdate_);
   opt(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME, extPerf_);
+  opt(XR_META_PERFORMANCE_METRICS_EXTENSION_NAME, extPerfMetrics_);
+  opt(XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME, extLayerSettings_);
   opt(XR_EXT_HAND_TRACKING_EXTENSION_NAME, extHand_);
   opt(XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME, extHandAim_);
   opt(XR_FB_COLOR_SPACE_EXTENSION_NAME, extColorSpace_);
@@ -164,6 +166,17 @@ bool OpenXrDevice::createInstance(android_app* app) {
     if (!foveationSupported()) { HOST_LOGW("foveation extensions listed but entry points missing; foveation off"); extFoveation_ = false; }
   }
   if (extPerf_) xrGetInstanceProcAddr(instance_, "xrPerfSettingsSetPerformanceLevelEXT", (PFN_xrVoidFunction*)&pfnPerfLevel_);
+  if (extPerfMetrics_) {
+    xrGetInstanceProcAddr(instance_, "xrEnumeratePerformanceMetricsCounterPathsMETA", (PFN_xrVoidFunction*)&pfnEnumPerfPaths_);
+    xrGetInstanceProcAddr(instance_, "xrSetPerformanceMetricsStateMETA", (PFN_xrVoidFunction*)&pfnSetPerfState_);
+    xrGetInstanceProcAddr(instance_, "xrQueryPerformanceMetricsCounterMETA", (PFN_xrVoidFunction*)&pfnQueryPerfCounter_);
+    if (!pfnEnumPerfPaths_ || !pfnSetPerfState_ || !pfnQueryPerfCounter_) {
+      HOST_LOGW("perf metrics: XR_META_performance_metrics listed but entry points missing; disabled");
+      extPerfMetrics_ = false;
+    } else {
+      enumeratePerfMetricPaths();
+    }
+  }
   return true;
 }
 
@@ -287,10 +300,9 @@ static const char* perfLevelName(int l) {
 
 // Sets CPU and GPU to start (or BOOST while boosted), each capped by the last thermal notification for its domain.
 void OpenXrDevice::applyPerfLevels() {
-  if (!perfCfg_.enabled || !pfnPerfLevel_ || session_ == XR_NULL_HANDLE) return;
+  if (!perfGov_.config().enabled || !pfnPerfLevel_ || session_ == XR_NULL_HANDLE) return;
   for (int d = 0; d < 2; ++d) {
-    int want = perfBoost_ ? (int)XR_PERF_SETTINGS_LEVEL_BOOST_EXT : perfCfg_.startLevel;
-    if (want > perfCap_[d]) want = perfCap_[d];
+    int want = perfGov_.desiredLevel(d, perfCap_[d]);
     if (want == perfLevel_[d]) continue;
     XrPerfSettingsDomainEXT dom = d == 0 ? XR_PERF_SETTINGS_DOMAIN_CPU_EXT : XR_PERF_SETTINGS_DOMAIN_GPU_EXT;
     XrResult r = pfnPerfLevel_(session_, dom, (XrPerfSettingsLevelEXT)want);
@@ -299,28 +311,133 @@ void OpenXrDevice::applyPerfLevels() {
   }
 }
 
-// Per frame, no allocation: a frame whose predicted display time moved by more than 1.5 periods missed at least one
-// vsync. Over each window: bad (misses >= ratio) -> BOOST; stableWindows good ones in a row -> back to start.
-void OpenXrDevice::perfFrame(XrTime predicted, XrDuration period) {
-  if (state_ != XR_SESSION_STATE_FOCUSED && state_ != XR_SESSION_STATE_VISIBLE) { perfLastPredicted_ = 0; return; }  // system UI up: not our misses
-  if (perfLastPredicted_ != 0 && period > 0 && predicted - perfLastPredicted_ > period + period / 2) { perfWinMisses_++; perfMissesStat_++; }
-  perfLastPredicted_ = predicted;
-  if (!perfCfg_.adaptive || !pfnPerfLevel_ || !perfCfg_.enabled) return;
-  if (++perfWinFrames_ < perfCfg_.window) return;
-  int threshold = (int)(perfCfg_.missRatio * perfCfg_.window); if (threshold < 1) threshold = 1;
-  if (perfWinMisses_ >= threshold) {
-    perfStable_ = 0;
-    if (!perfBoost_) { HOST_LOGI("perf: %d/%d frames missed, boosting", perfWinMisses_, perfWinFrames_); perfBoost_ = true; applyPerfLevels(); }
-  } else if (perfBoost_ && ++perfStable_ >= perfCfg_.stableWindows) {
-    HOST_LOGI("perf: %d stable windows, back to %s", perfStable_, perfLevelName(perfCfg_.startLevel)); perfBoost_ = false; perfStable_ = 0; applyPerfLevels();
+void OpenXrDevice::enumeratePerfMetricPaths() {
+  perfPathAppGpu_ = XR_NULL_PATH;
+  perfPathAppCpu_ = XR_NULL_PATH;
+  perfPathGpuUtil_ = XR_NULL_PATH;
+  if (!extPerfMetrics_ || !pfnEnumPerfPaths_ || instance_ == XR_NULL_HANDLE) return;
+  uint32_t count = 0;
+  XrResult r = pfnEnumPerfPaths_(instance_, 0, &count, nullptr);
+  if (XR_FAILED(r) || count == 0) {
+    HOST_LOGW("perf metrics: xrEnumeratePerformanceMetricsCounterPathsMETA failed or empty (%s, count=%u)", xrResultName(instance_, r), count);
+    return;
   }
-  perfWinFrames_ = 0; perfWinMisses_ = 0;
+  std::vector<XrPath> paths(count);
+  r = pfnEnumPerfPaths_(instance_, count, &count, paths.data());
+  if (XR_FAILED(r)) {
+    HOST_LOGW("perf metrics: counter path read failed (%s)", xrResultName(instance_, r));
+    return;
+  }
+  std::string listed;
+  for (uint32_t i = 0; i < count; ++i) {
+    char buf[XR_MAX_PATH_LENGTH] = {};
+    uint32_t len = 0;
+    if (XR_FAILED(xrPathToString(instance_, paths[i], sizeof buf, &len, buf))) continue;
+    if (!listed.empty()) listed += ' ';
+    listed += buf;
+    if (!strcmp(buf, "/perfmetrics_meta/app/gpu_frametime")) perfPathAppGpu_ = paths[i];
+    else if (!strcmp(buf, "/perfmetrics_meta/app/cpu_frametime")) perfPathAppCpu_ = paths[i];
+    else if (!strcmp(buf, "/perfmetrics_meta/device/gpu_utilization")) perfPathGpuUtil_ = paths[i];
+  }
+  HOST_LOGI("perf metrics: %u paths (%s) matched gpu=%d cpu=%d util=%d", count, listed.c_str(),
+            perfPathAppGpu_ != XR_NULL_PATH, perfPathAppCpu_ != XR_NULL_PATH, perfPathGpuUtil_ != XR_NULL_PATH);
+}
+
+void OpenXrDevice::setPerfMetricsEnabled(bool enabled) {
+  if (!extPerfMetrics_ || !pfnSetPerfState_ || session_ == XR_NULL_HANDLE) {
+    perfMetricsActive_ = false;
+    return;
+  }
+  if (enabled && perfPathAppGpu_ == XR_NULL_PATH && perfPathAppCpu_ == XR_NULL_PATH && perfPathGpuUtil_ == XR_NULL_PATH) {
+    perfMetricsActive_ = false;
+    return;
+  }
+  XrPerformanceMetricsStateMETA st{XR_TYPE_PERFORMANCE_METRICS_STATE_META};
+  st.enabled = enabled ? XR_TRUE : XR_FALSE;
+  XrResult r = pfnSetPerfState_(session_, &st);
+  perfMetricsActive_ = enabled && XR_SUCCEEDED(r);
+  HOST_LOGI("perf metrics: %s: %s", enabled ? "enable" : "disable", xrResultName(instance_, r));
+}
+
+bool OpenXrDevice::queryPerfMetricCounter(XrPath path, float maxValid, float& outVal) const {
+  if (!perfMetricsActive_ || !pfnQueryPerfCounter_ || session_ == XR_NULL_HANDLE || path == XR_NULL_PATH) return false;
+  XrPerformanceMetricsCounterMETA c{XR_TYPE_PERFORMANCE_METRICS_COUNTER_META};
+  if (XR_FAILED(pfnQueryPerfCounter_(session_, path, &c))) return false;
+  if (!(c.counterFlags & XR_PERFORMANCE_METRICS_COUNTER_ANY_VALUE_VALID_BIT_META)) return false;
+  float v = -1.0f;
+  if (c.counterFlags & XR_PERFORMANCE_METRICS_COUNTER_FLOAT_VALUE_VALID_BIT_META) v = c.floatValue;
+  else if (c.counterFlags & XR_PERFORMANCE_METRICS_COUNTER_UINT_VALUE_VALID_BIT_META) v = (float)c.uintValue;
+  else return false;
+  if (!std::isfinite(v) || v < 0.0f || v > maxValid) return false;
+  outVal = v;
+  return true;
+}
+
+// Per frame, no allocation: queries XR_META_performance_metrics (when active) and delegates windowing,
+// hysteresis, oscillation backoff, and GPU-gated dynamic scaling to PerfGovernor.
+void OpenXrDevice::perfFrame(XrTime predicted, XrDuration period) {
+  const bool active = state_ == XR_SESSION_STATE_FOCUSED || state_ == XR_SESSION_STATE_VISIBLE;
+  float appGpuMs = -1.0f, appCpuMs = -1.0f, gpuUtil = -1.0f;
+  if (active && perfMetricsActive_) {
+    if (queryPerfMetricCounter(perfPathAppGpu_, kMaxPerfMetricFrameMs, appGpuMs)) {
+      perfMetricsGpuMs_ = appGpuMs;
+      perfStatGpuSum_ += appGpuMs;
+      perfStatGpuCount_++;
+    }
+    if (queryPerfMetricCounter(perfPathAppCpu_, kMaxPerfMetricFrameMs, appCpuMs)) {
+      perfMetricsCpuMs_ = appCpuMs;
+      perfStatCpuSum_ += appCpuMs;
+      perfStatCpuCount_++;
+    }
+    if (queryPerfMetricCounter(perfPathGpuUtil_, kMaxPerfMetricUtilPct, gpuUtil)) {
+      perfMetricsGpuUtil_ = gpuUtil;
+      perfStatUtilSum_ += gpuUtil;
+      perfStatUtilCount_++;
+    }
+  }
+  const auto res = perfGov_.onFrame((int64_t)predicted, (int64_t)period, active, pfnPerfLevel_ != nullptr, appGpuMs, appCpuMs);
+  if (res.action == PerfGovernor::Action::kBoost) {
+    if (res.hasHwGpu) HOST_LOGI("perf: %d/%d frames missed (hw gpu %.2fms cpu %.2fms), boosting (dwell %d windows%s)", res.misses, res.frames, res.avgAppGpuMs, res.avgAppCpuMs, res.nextRequiredStable, res.oscillated ? ", backoff" : "");
+    else HOST_LOGI("perf: %d/%d frames missed, boosting (dwell %d windows%s)", res.misses, res.frames, res.nextRequiredStable, res.oscillated ? ", backoff" : "");
+    applyPerfLevels();
+  } else if (res.action == PerfGovernor::Action::kStepDown) {
+    HOST_LOGI("perf: %d stable windows, back to %s", res.stableCount, perfLevelName(perfGov_.config().startLevel));
+    applyPerfLevels();
+  }
+  if (res.scaleChanged) {
+    const int eyeW = scArray_ > 1 ? scW_ : scW_ / 2;
+    const int rw = alignScaledExtent(eyeW, res.scale, perfGov_.config().dynamicScale.align);
+    const int rh = alignScaledExtent(scH_, res.scale, perfGov_.config().dynamicScale.align);
+    if (res.hasHwGpu) HOST_LOGI("perf: dynamic scale -> %.2f (%dx%d, hw gpu %.2fms cpu %.2fms%s)", res.scale, rw, rh, res.avgAppGpuMs, res.avgAppCpuMs, res.scaleOscillated ? ", backoff" : "");
+    else HOST_LOGI("perf: dynamic scale -> %.2f (%dx%d%s)", res.scale, rw, rh, res.scaleOscillated ? ", backoff" : "");
+  }
+}
+
+void OpenXrDevice::fillRenderExtent(XrFrameInfo& out) const {
+  const int eyeW = scArray_ > 1 ? scW_ : scW_ / 2;
+  const float sc = perfGov_.currentScale();
+  const int align = perfGov_.config().dynamicScale.align;
+  out.renderW = alignScaledExtent(eyeW, sc, align);
+  out.renderH = alignScaledExtent(scH_, sc, align);
 }
 
 std::string OpenXrDevice::perfLine() {
-  char b[96];
-  snprintf(b, sizeof b, "fov %s perf cpu %s gpu %s miss %d", foveationName(fovApplied_), perfLevelName(perfLevel_[0]), perfLevelName(perfLevel_[1]), perfMissesStat_);
-  perfMissesStat_ = 0; return b;
+  char b[192];
+  const int eyeW = scArray_ > 1 ? scW_ : scW_ / 2;
+  const float sc = perfGov_.currentScale();
+  const int rw = alignScaledExtent(eyeW, sc, perfGov_.config().dynamicScale.align);
+  const int rh = alignScaledExtent(scH_, sc, perfGov_.config().dynamicScale.align);
+  int n = snprintf(b, sizeof b, "fov %s perf cpu %s gpu %s miss %d scale %.2f %dx%d", foveationName(fovApplied_), perfLevelName(perfLevel_[0]), perfLevelName(perfLevel_[1]), perfGov_.takeMissesStat(), sc, rw, rh);
+  if (perfStatGpuCount_ > 0 || perfStatCpuCount_ > 0) {
+    const double avgGpu = perfStatGpuCount_ > 0 ? perfStatGpuSum_ / perfStatGpuCount_ : -1.0;
+    const double avgCpu = perfStatCpuCount_ > 0 ? perfStatCpuSum_ / perfStatCpuCount_ : -1.0;
+    const double avgUtil = perfStatUtilCount_ > 0 ? perfStatUtilSum_ / perfStatUtilCount_ : -1.0;
+    if (avgUtil >= 0.0) snprintf(b + n, sizeof b - n, " hw gpu %.2fms cpu %.2fms util %.0f%%", avgGpu, avgCpu, avgUtil);
+    else snprintf(b + n, sizeof b - n, " hw gpu %.2fms cpu %.2fms", avgGpu, avgCpu);
+    perfStatGpuSum_ = perfStatCpuSum_ = perfStatUtilSum_ = 0.0;
+    perfStatGpuCount_ = perfStatCpuCount_ = perfStatUtilCount_ = 0;
+  }
+  return b;
 }
 
 bool OpenXrDevice::createSwapchain(const SwapchainDesc& d) {
@@ -405,13 +522,21 @@ bool OpenXrDevice::beginSession() {
   XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO}; bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
   XR_CHECK(xrBeginSession(session_, &bi), "xrBeginSession");
   running_ = true; input_.attach(); renderModels_.markDirty(); HOST_LOGI("session begun");
-  perfLastPredicted_ = 0; perfWinFrames_ = perfWinMisses_ = perfStable_ = 0;
+  perfGov_.resetSession();
+  const PerfConfig& pc = perfGov_.config();
   if (!extPerf_) HOST_LOGI("perf: XR_EXT_performance_settings unavailable");
-  else if (!perfCfg_.enabled) HOST_LOGI("perf: levels left to the runtime (host.json xr.perf.enabled false)");
-  else { HOST_LOGI("perf: start %s, adaptive %d (window %d frames, miss ratio %.2f, %d stable windows)", perfLevelName(perfCfg_.startLevel), perfCfg_.adaptive, perfCfg_.window, perfCfg_.missRatio, perfCfg_.stableWindows); perfLevel_[0] = perfLevel_[1] = -1; applyPerfLevels(); }
+  else if (!pc.enabled) HOST_LOGI("perf: levels left to the runtime (host.json xr.perf.enabled false)");
+  else { HOST_LOGI("perf: start %s, adaptive %d (window %d frames, miss ratio %.2f, stable ratio %.3f, dwell %d..%d windows, boostGpu %d)", perfLevelName(pc.startLevel), pc.adaptive, pc.window, pc.missRatio, pc.stableMissRatio, pc.stableWindows, pc.maxStableWindows, pc.boostGpu); perfLevel_[0] = perfLevel_[1] = -1; applyPerfLevels(); }
+  if (pc.dynamicScale.enabled || pc.dynamicScale.forceScale < 0.999f) HOST_LOGI("perf: dynamicScale enabled=%d forceScale=%.2f missRatio=%.2f gpuBudget=%.2f gpuRecover=%.2f steps=%zu down=%d up=%d..%d align=%d", pc.dynamicScale.enabled, pc.dynamicScale.forceScale, pc.dynamicScale.missRatio, pc.dynamicScale.gpuBudgetRatio, pc.dynamicScale.gpuRecoverRatio, pc.dynamicScale.steps.size(), pc.dynamicScale.downWindows, pc.dynamicScale.upWindows, pc.dynamicScale.maxUpWindows, pc.dynamicScale.align);
+  perfMetricsGpuMs_ = perfMetricsCpuMs_ = perfMetricsGpuUtil_ = -1.0f;
+  perfStatGpuSum_ = perfStatCpuSum_ = perfStatUtilSum_ = 0.0;
+  perfStatGpuCount_ = perfStatCpuCount_ = perfStatUtilCount_ = 0;
+  setPerfMetricsEnabled(true);
+  layerSettingsActive_ = false;
+  HOST_LOGI("layerSettings: ext=%d mode=%s", extLayerSettings_ ? 1 : 0, host::sharpenModeName(pc.dynamicScale.sharpen));
   return true;
 }
-bool OpenXrDevice::endSession() { if (beforeSessionEnd) beforeSessionEnd(); XR_CHECK(xrEndSession(session_), "xrEndSession"); running_ = false; HOST_LOGI("session ended"); return true; }
+bool OpenXrDevice::endSession() { setPerfMetricsEnabled(false); if (beforeSessionEnd) beforeSessionEnd(); XR_CHECK(xrEndSession(session_), "xrEndSession"); running_ = false; HOST_LOGI("session ended"); return true; }
 void OpenXrDevice::requestExit() { if (session_ && running_) xrRequestExitSession(session_); exitRequested_ = true; }
 
 bool OpenXrDevice::pollEvents() {
@@ -553,13 +678,14 @@ void OpenXrDevice::locateWaited(XrFrameInfo& out, double loopNowMs) {
   input_.sync(session_, base, out.displayTime, out.input);
   renderModels_.update(input_.gripSpaces(), out.displayTime);
   prof_[3] += xrNowMs() - tD;
-  out.width = scW_; out.height = scH_; out.arraySize = scArray_;
+  out.width = scW_; out.height = scH_; out.arraySize = scArray_; fillRenderExtent(out);
+  out.appGpuTimeMs = perfMetricsGpuMs_; out.appCpuTimeMs = perfMetricsCpuMs_; out.gpuUtilPct = perfMetricsGpuUtil_;
 }
 
 void OpenXrDevice::acquire(XrFrameInfo& out) {
   BindingGuard keep("xr acquire", &bindGuardHits_, bindGuardFrames_ > 0);
   const double tE = xrNowMs();
-  out.colorTexture = 0; out.width = scW_; out.height = scH_; out.arraySize = scArray_;
+  out.colorTexture = 0; out.width = scW_; out.height = scH_; out.arraySize = scArray_; fillRenderExtent(out);
   if (out.shouldRender && swapchain_) {
     XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
     if (XR_SUCCEEDED(xrAcquireSwapchainImage(swapchain_, &ai, &out.imageIndex))) {
@@ -589,6 +715,7 @@ void OpenXrDevice::bindGuardFrameDone() {
 void OpenXrDevice::endFrameGuarded(const XrFrameInfo& f, bool submit) {
   if (f.colorTexture) { XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO}; xrReleaseSwapchainImage(swapchain_, &ri); }
   XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+  XrCompositionLayerSettingsFB layerSettings{XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB};
   const XrCompositionLayerBaseHeader* layers[2] = {(XrCompositionLayerBaseHeader*)&layer, nullptr};
   // Quest composites passthrough as a LAYER (the runtime offers only OPAQUE as a blend mode): it goes under the
   // projection layer, whose texels are then blended by their alpha — what the browser does for immersive-ar.
@@ -599,10 +726,23 @@ void OpenXrDevice::endFrameGuarded(const XrFrameInfo& f, bool submit) {
       projViews_[i].subImage.swapchain = swapchain_;
       projViews_[i].subImage.imageArrayIndex = scArray_ > 1 ? i : 0;
       int eyeW = scArray_ > 1 ? scW_ : scW_ / 2;
+      int rectW = (f.renderW > 0 && f.renderW < eyeW) ? f.renderW : eyeW;
+      int rectH = (f.renderH > 0 && f.renderH < scH_) ? f.renderH : scH_;
       projViews_[i].subImage.imageRect.offset = {scArray_ > 1 ? 0 : (int)i * eyeW, 0};
-      projViews_[i].subImage.imageRect.extent = {eyeW, scH_};
+      projViews_[i].subImage.imageRect.extent = {rectW, rectH};
     }
     layer.space = baseSpace(); layer.viewCount = 2; layer.views = projViews_; layer.layerFlags = 0;
+    const float curScale = currentDynamicScale();
+    const bool sharpenOn = host::shouldApplySharpening(perfGov_.config().dynamicScale.sharpen, extLayerSettings_, curScale);
+    if (sharpenOn) {
+      layerSettings.next = nullptr;
+      layerSettings.layerFlags = XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SHARPENING_BIT_FB;
+      layer.next = &layerSettings;
+    }
+    if (sharpenOn != layerSettingsActive_) {
+      layerSettingsActive_ = sharpenOn;
+      HOST_LOGI("layerSettings: projection QUALITY_SHARPENING %s (mode=%s scale=%.2f)", sharpenOn ? "ON" : "OFF", host::sharpenModeName(perfGov_.config().dynamicScale.sharpen), curScale);
+    }
     ei.layerCount = 1; ei.layers = layers;
     const XrCompositionLayerBaseHeader* pt = blendAlpha_ ? scene_.passthroughLayer() : nullptr;
     if (pt) {

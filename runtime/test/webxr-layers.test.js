@@ -367,3 +367,94 @@ test('projection layer: each visible frame re-points the opaque colorTexture, th
     await s.end()
   }
 })
+
+test('XRWebGLBinding projection layer: invalidates depth+stencil after draws unless xr.invalidate is false or host owns depth', async () => {
+  async function runCase(cfg, extra, textureType = 'texture-array') {
+    const h = harness(cfg, extra)
+    const inv = []
+    h.g.__hostOpaqueTexture = (getName) => ({
+      get _name() { return getName() },
+      _attachments: [{ fbo: 42 }],
+      _ctx: {
+        _reattachOpaque() {},
+        _clearOpaque() {},
+        _invalidateOpaqueDepth(tex) { inv.push(tex._name) },
+      },
+    })
+    const s = await h.session()
+    const gl = fakeGL()
+    const binding = new h.g.XRWebGLBinding(s, gl)
+    const layer = binding.createProjectionLayer({ textureType })
+    s.updateRenderState({ layers: [layer] })
+    const floor = await s.requestReferenceSpace('local-floor')
+    s.requestAnimationFrame((_t, frame) => {
+      const pose = frame.getViewerPose(floor)
+      binding.getViewSubImage(layer, pose.views[0])
+    })
+    h.frame[F.COLOR_TEX] = 7
+    h.tick()
+    return inv
+  }
+
+  assert.equal((await runCase({}, {})).length, 1, 'invalidates projection-layer eye depth after shouldRender frame')
+  assert.equal((await runCase({ invalidate: false }, {})).length, 0, 'xr.invalidate: false disables projection-layer depth invalidation')
+  assert.equal((await runCase({}, { beginResult: { width: 1680, height: 1760, rates: [90], rate: 90, hasStage: true, stageWidth: 2, stageDepth: 2, hands: false, depthTexture: 99 } }, 'texture')).length, 0, 'host-owned depthTexture (Vision Pro) is never invalidated')
+})
+
+test('dynamic subImage.imageRect updates projection layer subImage.viewport and gl._setXrDynamicRect per frame', async () => {
+  const h = harness()
+  const gl = fakeGL()
+  const dynCalls = []
+  gl._setXrDynamicRect = (w, h2, stride) => dynCalls.push([w, h2, stride])
+  h.g.__hostGL = () => gl
+  const s = await h.session()
+  const ref = await s.requestReferenceSpace('local')
+  const binding = new h.g.XRWebGLBinding(s, gl)
+  const layer = binding.createProjectionLayer({ textureType: 'texture-array' })
+  s.updateRenderState({ layers: [layer] })
+
+  let seen = null
+  const step = (rw, rh) => {
+    h.frame[F.RENDER_W] = rw; h.frame[F.RENDER_H] = rh
+    s.requestAnimationFrame((_t, frame) => {
+      const pose = frame.getViewerPose(ref)
+      seen = pose ? binding.getViewSubImage(layer, pose.views[0]).viewport : null
+    })
+    h.tick()
+  }
+  // First frame at 0.8x (1344x1408 of 1680x1760).
+  step(1344, 1408)
+  assert.deepEqual(dynCalls.at(-1), [1344, 1408, 0])
+  if (seen) { assert.equal(seen.width, 1344); assert.equal(seen.height, 1408) }
+  // Recovery to 1.0x clears clamping (0, 0, 0) and restores full viewport.
+  step(1680, 1760)
+  assert.deepEqual(dynCalls.at(-1), [0, 0, 0])
+  if (seen) { assert.equal(seen.width, 1680); assert.equal(seen.height, 1760) }
+})
+
+test('__hostXrPerf exposes hardware appGpuTimeMs/appCpuTimeMs/gpuUtilPct in place and resets on session end', async () => {
+  const h = harness()
+  const gl = fakeGL()
+  h.g.__hostGL = () => gl
+  const s = await h.session()
+  const binding = new h.g.XRWebGLBinding(s, gl)
+  const layer = binding.createProjectionLayer({ textureType: 'texture-array' })
+  s.updateRenderState({ layers: [layer] })
+  const perfRef = h.g.__hostXrPerf
+  assert.ok(perfRef && typeof perfRef === 'object')
+  h.frame[F.RENDER_W] = 1512; h.frame[F.RENDER_H] = 1584
+  h.frame[F.APP_GPU_MS] = 7.25; h.frame[F.APP_CPU_MS] = 4.5; h.frame[F.GPU_UTIL] = 62
+  h.tick()
+  assert.equal(h.g.__hostXrPerf, perfRef, 'updates preallocated object in place with zero per-frame allocations')
+  assert.equal(perfRef.available, true)
+  assert.equal(perfRef.appGpuTimeMs, 7.25)
+  assert.equal(perfRef.appCpuTimeMs, 4.5)
+  assert.equal(perfRef.gpuUtilPct, 62)
+  assert.equal(perfRef.renderW, 1512)
+  assert.equal(perfRef.renderH, 1584)
+  assert.equal(perfRef.scale, 0.9)
+  await s.end()
+  assert.equal(perfRef.available, false)
+  assert.equal(perfRef.appGpuTimeMs, -1)
+  assert.equal(perfRef.appCpuTimeMs, -1)
+})
