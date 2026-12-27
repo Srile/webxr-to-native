@@ -28,8 +28,6 @@
         <meta-data android:name="com.oculus.intent.category.VR" android:value="vr_only"/>
         <!-- OS splash: the shell shows assets/vr_splash.png instead of its generic loading void from launch until the app's first frame (host.json app.splash, tools/pack.mjs). -->
         <meta-data android:name="com.oculus.ossplash" android:value="${osSplash}"/>
-        <!-- Quest 3/3S CPU/GPU level trading (-1: +1 CPU/-1 GPU, 0: balanced, 1: -1 CPU/+1 GPU; host.json xr.tradeCpuForGpu). -->
-        <meta-data android:name="com.oculus.trade_cpu_for_gpu_amount" android:value="${tradeCpuForGpu}"/>
         <activity android:name="android.app.NativeActivity" android:exported="true"
             android:launchMode="singleTask" android:screenOrientation="landscape"
             android:excludeFromRecents="false" android:resizeableActivity="false"

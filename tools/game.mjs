@@ -81,10 +81,11 @@ export function videoSwitch(cfg, build) {
   return { define: `-DHOST_VIDEO=${flag}`, stale: was !== null && was !== flag }
 }
 // Quest 3/3S CPU/GPU level trading (com.oculus.trade_cpu_for_gpu_amount in AndroidManifest.xml):
-// -1 = +1 CPU / -1 GPU (CPU-bound apps), 0 = balanced default, 1 = -1 CPU / +1 GPU (GPU-bound apps).
+// -1 = +1 CPU / -1 GPU (CPU-bound apps), 0 = balanced, 1 = -1 CPU / +1 GPU (GPU-bound apps).
+// null when host.json does not set it (or sets something else): the manifest then carries no such entry.
 export function tradeCpuForGpu(cfg) {
   const raw = cfg?.xr?.tradeCpuForGpu
   if (raw === -1 || raw === 0 || raw === 1) return raw
-  if (typeof raw === 'string' && /^-?[01]$/.test(raw.trim())) return Number(raw.trim())
-  return 0
+  if (typeof raw === 'string' && /^(-1|0|1)$/.test(raw.trim())) return Number(raw.trim())
+  return null
 }

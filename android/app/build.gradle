@@ -4,8 +4,9 @@ def hostPackage = project.property('host.package')
 def hostAppName = project.property('host.appName')
 // The OS splash (assets/vr_splash.png, staged by tools/pack.mjs from host.json app.splash).
 def hostOsSplash = project.hasProperty('host.osSplash') ? project.property('host.osSplash') : 'false'
-// Quest 3/3S CPU/GPU level trading (-1 = +1 CPU/-1 GPU, 0 = balanced, 1 = -1 CPU/+1 GPU; host.json xr.tradeCpuForGpu).
-def hostTradeCpuForGpu = project.hasProperty('host.tradeCpuForGpu') ? project.property('host.tradeCpuForGpu') : '0'
+// Quest 3/3S CPU/GPU level trading (-1 = +1 CPU/-1 GPU, 0 = balanced, 1 = -1 CPU/+1 GPU; host.json xr.tradeCpuForGpu):
+// its manifest entry (src/tradecpu/AndroidManifest.xml) only for a game that sets it; null: the manifest as it was.
+def hostTradeCpuForGpu = project.hasProperty('host.tradeCpuForGpu') && project.property('host.tradeCpuForGpu') in ['-1', '0', '1'] ? project.property('host.tradeCpuForGpu') : null
 // The phone build (host.json android.formFactor, tools/pack.mjs --phone): its own manifest, no Meta Platform SDK.
 def hostPhone = project.hasProperty('host.formFactor') && project.property('host.formFactor') == 'phone'
 def hostOrientation = project.hasProperty('host.orientation') ? project.property('host.orientation') : 'landscape'
@@ -44,7 +45,8 @@ android {
         targetSdk 34
         versionCode project.property('host.versionCode').toInteger()
         versionName project.property('host.versionName')
-        manifestPlaceholders = [appName: hostAppName, osSplash: hostOsSplash, tradeCpuForGpu: hostTradeCpuForGpu, orientation: hostOrientation, allowBackup: hostCloudBackup ? 'true' : 'false']
+        manifestPlaceholders = [appName: hostAppName, osSplash: hostOsSplash, orientation: hostOrientation, allowBackup: hostCloudBackup ? 'true' : 'false']
+        if (hostTradeCpuForGpu != null) manifestPlaceholders.tradeCpuForGpu = hostTradeCpuForGpu
         ndk { abiFilters 'arm64-v8a' }
         externalNativeBuild { cmake { arguments '-DANDROID_STL=c++_shared', '-DANDROID_PLATFORM=android-29', "-DHOST_PHONE=${hostPhone ? 'ON' : 'OFF'}", "-DHOST_WEBRTC=${hostWebrtc ? 'ON' : 'OFF'}", "-DHOST_CANVAS_TEXT=${hostCanvasText ? 'ON' : 'OFF'}", "-DHOST_SVG=${hostSvg ? 'ON' : 'OFF'}", "-DHOST_MICROPHONE=${hostMicrophone ? 'ON' : 'OFF'}", "-DHOST_CAMERA=${hostCamera ? 'ON' : 'OFF'}", "-DHOST_V8_INTL=${hostIntl ? 'ON' : 'OFF'}", "-DHOST_STORAGE=${hostStorage ? 'ON' : 'OFF'}", "-DHOST_VIDEO=${hostVideo ? 'ON' : 'OFF'}"; cppFlags '' } }
 
@@ -62,4 +64,5 @@ androidComponents { onVariants(selector().all()) { variant ->
     if (hostMicrophone) variant.sources.manifests.addStaticManifestFile(file('src/microphone/AndroidManifest.xml').absolutePath)
     if (hostCamera) variant.sources.manifests.addStaticManifestFile(file('src/camera/AndroidManifest.xml').absolutePath)
     if (hostSharedSpaces) variant.sources.manifests.addStaticManifestFile(file('src/sharedspaces/AndroidManifest.xml').absolutePath)
+    if (hostTradeCpuForGpu != null && !hostPhone) variant.sources.manifests.addStaticManifestFile(file('src/tradecpu/AndroidManifest.xml').absolutePath)
 } }
