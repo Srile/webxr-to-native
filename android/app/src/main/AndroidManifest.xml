@@ -34,6 +34,8 @@
             android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|density|screenSize|smallestScreenSize|layoutDirection|colorMode|fontWeightAdjustment|grammaticalGender"
             android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
             <meta-data android:name="android.app.lib_name" android:value="webxrhost"/>
+            <!-- host/android/quest_entry.cpp: non-blocking NativeActivity callbacks so Android's UI thread never waits on the host thread. -->
+            <meta-data android:name="android.app.func_name" android:value="webxrhost_onCreateQuest"/>
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="com.oculus.intent.category.VR"/>

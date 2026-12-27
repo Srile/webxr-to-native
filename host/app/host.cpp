@@ -2,6 +2,7 @@
 #include "core/boot.h"
 #include "core/log.h"
 #include "android/package_info.h"
+#include "android/quest_entry.h"
 #include "js/console.h"
 #include "xr/xr_frame_bridge.h"
 #include "android/permissions.h"
@@ -169,7 +170,10 @@ bool Host::startJs() {
   svc_.packageName = config_.at("app").s("package", "webxr-host");
   svc_.appResumed = &resumed_; svc_.appPauses = &pauses_;
   if (phone_) { svc_.formFactor = "phone"; svc_.pageInput = true; svc_.flatScaled = true; touch::configure(config_, assets_, /*touchScreen=*/true); }
-  svc_.javaVm = app_->activity->vm; svc_.activity = app_->activity->clazz;
+  svc_.javaVm = app_->activity->vm;
+  // On Quest, use the own JNI global ref from quest_entry.cpp so Android deleting its NativeCode ref after onDestroy
+  // returns cannot invalidate JNI calls from a host pass still winding down.
+  svc_.activity = host::quest::activityRef() ? host::quest::activityRef() : app_->activity->clazz;
   // Bytecode from the last launch (host.json debug.codeCache): the page's scripts skip their parse and compile. Keyed
   // on this build (V8, its flags, the APK's versionCode and install time), so an update never takes a stale one.
   if (config_.at("debug").bo("codeCache", true)) {
@@ -187,7 +191,7 @@ bool Host::startJs() {
     scenePermissionAsked_ = true;  // xrTick queries the scene once it is granted
     sceneAsk_.request(std::move(done));
   };
-  svc_.requestExit = [this] { if (phone_) exit_ = true; else if (app_) ANativeActivity_finish(app_->activity); };  // a phone's host thread ends, then finishes the activity
+  svc_.requestExit = [this] { if (phone_ || host::quest::destroying()) exit_ = true; else if (app_) ANativeActivity_finish(app_->activity); };  // a phone's host thread ends, then finishes the activity; on Quest, never touch ANativeActivity after onDestroy
   std::vector<std::string> allow; for (auto& a : config_.at("network").at("allow").arr) if (a.type == Json::String) allow.push_back(a.str);
   http_.init(app_->activity->vm, &loop_, allow);
   store_.init(svc_.filesDir + "/localStorage.json");
@@ -252,7 +256,14 @@ bool Host::xrBegin(const Json& opts, Json& out) {
   // would otherwise come straight back, over the session that has started, and take its focus.
   const bool pageAsked = scenePageAsked_; scenePageAsked_ = false;
   if (d.scene && !pageAsked && !hasPermission(svc_.javaVm, svc_.activity, kScenePermission) && !sceneAsk_.refusedThisRun()) { scenePermissionAsked_ = true; sceneAsk_.init(&svc_); sceneAsk_.request([](bool) {}); }
-  if (!glq::sync("createSwapchain", [&] { return xr_.createSwapchain(d); })) return false;
+  if (!glq::sync("createSwapchain", [&] {
+        // On Quest, unbind the Android window EGL surface while the Surface is live and keep the 16x16 pbuffer
+        // current for VR so Host::onWindowLost() never has to sync eglDestroySurface against a torn-down Surface.
+        const auto action = xrWin_.onXrBegin(phone_);
+        if (action == XrWindowState::kUnbindWindow) egl_.unbindWindow();
+        else if (action == XrWindowState::kMakeCurrentPbuffer) egl_.makeCurrent();
+        return xr_.createSwapchain(d);
+      })) return false;
   xrActive_ = true; firstXrFrame_ = true;  // firstXrFrameDone logs this session's first frame
   double rate = opts.n("preferredRate", config_.at("xr").n("preferredRate", 0)); if (rate > 0) xr_.requestRefreshRate((float)rate);
   double fov = opts.n("foveation", config_.at("xr").n("foveation", -1)); if (fov >= 0) glq::sync("setFoveation", [&] { xr_.setFoveation((float)fov); });
@@ -269,10 +280,24 @@ bool Host::xrBegin(const Json& opts, Json& out) {
   return true;
 }
 
-void Host::xrEnd() { xrActive_ = false; xrSeenVisible_ = false; glq::sync("destroySwapchain", [&] { xr_.destroySwapchain(); }); xr_.resetFoveation(); scenePermissionAsked_ = false; HOST_LOGI("xr end (swapchain dropped; session kept)"); }
+void Host::xrEnd() {
+  xrActive_ = false; xrSeenVisible_ = false;
+  const bool rebind = xrWin_.onXrEnd(phone_, window_ != nullptr, mode_ == "native-clear", eglUp_);
+  const bool bound = glq::sync("destroySwapchain", [&] {
+    xr_.destroySwapchain();
+    return rebind ? egl_.bindWindow(window_) : false;
+  });
+  if (rebind) xrWin_.setWindowBound(bound);
+  xr_.resetFoveation(); scenePermissionAsked_ = false;
+  HOST_LOGI("xr end (swapchain dropped; session kept)");
+}
 
 void Host::onWindow(ANativeWindow* win) {
-  window_ = win; if (mode_ != "native-clear" && eglUp_) { glq::sync("bindWindow", [&] { egl_.bindWindow(win); }); }
+  window_ = win;
+  if (xrWin_.shouldBindOnWindow(phone_, win != nullptr, mode_ == "native-clear", eglUp_, xrActive_)) {
+    const bool bound = glq::sync("bindWindow", [&] { return egl_.bindWindow(win); });
+    xrWin_.setWindowBound(bound);
+  }
   // A phone's display may run at 90 or 120 Hz: ask it for the page's rate (the system may switch the display), and
   // pace the swaps to whatever it runs at (flatTick), so frames come evenly instead of alternating 8 and 16 ms.
   if (phone_ && win) {
@@ -282,7 +307,10 @@ void Host::onWindow(ANativeWindow* win) {
     insetW_ = 0;  // re-read the display at once
   }
 }
-void Host::onWindowLost() { window_ = nullptr; if (eglUp_) glq::sync("unbindWindow", [&] { egl_.unbindWindow(); }); }
+void Host::onWindowLost() {
+  window_ = nullptr;
+  if (xrWin_.onWindowLost(eglUp_)) glq::sync("unbindWindow", [&] { egl_.unbindWindow(); });
+}
 void Host::requestVsync() {
   if (vsyncPosted_) return;
   if (AChoreographer* c = AChoreographer_getInstance()) { AChoreographer_postFrameCallback64(c, onVsync, this); vsyncPosted_ = true; }
