@@ -48,6 +48,11 @@ const sharedSpaces = cfg.xr?.sharedSpaces === true && !phone
 if (app.metaAppId != null && (typeof app.metaAppId !== 'string' || !/^[0-9]+$/.test(app.metaAppId))) { console.error(`app.metaAppId must be a string of digits ("${app.metaAppId}"), as the Developer Dashboard shows it`); process.exit(2) }
 const metaPlatform = !phone && app.metaAppId != null
 const metaLoader = join(root, 'third_party/ovr_platform_android/lib/arm64-v8a/libovrplatformloader.so')
+// navigator.horizon.rateAndReview (host.json platform.rateAndReview): the store's rating prompt is a request of
+// Horizon OS's platform client core, which the OS lends only to an app whose manifest declares it
+// (android/app/src/metaplatform). The host reads the same key to bind the native.
+const rateAndReview = metaPlatform && cfg.platform?.rateAndReview === true
+if (cfg.platform?.rateAndReview === true && !metaPlatform) console.warn('pack: platform.rateAndReview needs app.metaAppId (and a Quest build); the page finds no navigator.horizon.rateAndReview')
 // app.cloudBackup: Android Auto Backup of the app's files (localStorage, IndexedDB, the game's saves), which Meta
 // Cloud Backup syncs between a person's headsets. Off by default: a store build opts in.
 const cloudBackup = app.cloudBackup === true && !phone
@@ -230,11 +235,11 @@ if (cfg.steam?.lib) {
 writeBackupRules()
 const task = release ? 'assembleRelease' : 'assembleDebug'
 const versionCode = app.versionCode ?? Math.floor(Date.now() / 60000) % 2000000000
-const gradleArgs = [task, `-Phost.package=${pkg}`, `-Phost.appName=${name}`, `-Phost.versionCode=${versionCode}`, `-Phost.versionName=${appVersion(cfg, cfgPath)}`, `-Phost.osSplash=${osSplash}`, `-Phost.formFactor=${phone ? 'phone' : 'quest'}`, `-Phost.orientation=${orientation}`, `-Phost.webrtc=${webrtc}`, `-Phost.canvasText=${canvasText}`, `-Phost.svg=${svg}`, `-Phost.microphone=${microphone}`, `-Phost.camera=${camera}`, `-Phost.sharedSpaces=${sharedSpaces}`, `-Phost.intl=${intl}`, `-Phost.storage=${storage}`, `-Phost.video=${video}`, `-Phost.metaPlatform=${metaPlatform}`, `-Phost.cloudBackup=${cloudBackup}`, '--console=plain', '-q']
+const gradleArgs = [task, `-Phost.package=${pkg}`, `-Phost.appName=${name}`, `-Phost.versionCode=${versionCode}`, `-Phost.versionName=${appVersion(cfg, cfgPath)}`, `-Phost.osSplash=${osSplash}`, `-Phost.formFactor=${phone ? 'phone' : 'quest'}`, `-Phost.orientation=${orientation}`, `-Phost.webrtc=${webrtc}`, `-Phost.canvasText=${canvasText}`, `-Phost.svg=${svg}`, `-Phost.microphone=${microphone}`, `-Phost.camera=${camera}`, `-Phost.sharedSpaces=${sharedSpaces}`, `-Phost.intl=${intl}`, `-Phost.storage=${storage}`, `-Phost.video=${video}`, `-Phost.metaPlatform=${metaPlatform}`, `-Phost.rateAndReview=${rateAndReview}`, `-Phost.cloudBackup=${cloudBackup}`, '--console=plain', '-q']
 const gradleBat = join(root, 'android/gradlew.bat')
 const gradle = process.platform === 'win32' && existsSync(gradleBat) ? gradleBat : existsSync(join(root, 'android/gradlew')) ? join(root, 'android/gradlew') : join(env.ANDROID_HOME ? dirname(dirname(env.ANDROID_HOME)) : root, 'sdk/gradle-8.9/bin/gradle')
 if (!existsSync(join(root, 'android/local.properties'))) writeFileSync(join(root, 'android/local.properties'), `sdk.dir=${(env.ANDROID_HOME ?? '').replace(/\\/g, '/')}\n`)
-console.log(`gradle ${task} package=${pkg}${phone ? ' (phone)' : ''}${webrtc ? ' +webrtc' : ''}${canvasText ? ' +canvasText' : ''}${svg ? ' +svg' : ''}${microphone ? ' +microphone' : ''}${camera ? ' +camera' : ''}${sharedSpaces ? ' +sharedSpaces' : ''}${intl ? ' +intl' : ''}${storage ? ' +storage' : ''}${video ? ' +video' : ''}${metaPlatform ? ' +metaPlatform' : ''}${cloudBackup ? ' +cloudBackup' : ''}`)
+console.log(`gradle ${task} package=${pkg}${phone ? ' (phone)' : ''}${webrtc ? ' +webrtc' : ''}${canvasText ? ' +canvasText' : ''}${svg ? ' +svg' : ''}${microphone ? ' +microphone' : ''}${camera ? ' +camera' : ''}${sharedSpaces ? ' +sharedSpaces' : ''}${intl ? ' +intl' : ''}${storage ? ' +storage' : ''}${video ? ' +video' : ''}${metaPlatform ? ' +metaPlatform' : ''}${rateAndReview ? ' +rateAndReview' : ''}${cloudBackup ? ' +cloudBackup' : ''}`)
 // gradlew.bat is the Windows entry. cmd splits on spaces, so quote those args (the app name).
 const gradleCmd = process.platform === 'win32' ? gradleArgs.map(a => /[\s"]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a) : gradleArgs
 const r = spawnSync(gradle, gradleCmd, { cwd: join(root, 'android'), env, stdio: 'inherit', shell: process.platform === 'win32' })
