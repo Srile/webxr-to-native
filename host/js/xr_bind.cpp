@@ -38,7 +38,8 @@ void xrBegin(const v8::FunctionCallbackInfo<v8::Value>& a) {
 void xrEnd(const v8::FunctionCallbackInfo<v8::Value>&) {
   if (g_svc->xr) g_svc->xr->anchors().endSession();
   // The page's compositor layers end with its session (the projection swapchain alone no longer takes them along).
-  if (g_svc->xr) glq::sync("layersEnd", [&] { g_svc->xr->destroyAuxLayers(); });
+  // Without xr.layers there are none, and nothing is asked of the GL thread.
+  if (g_svc->xr && g_svc->xr->auxSupported(kAuxQuad)) glq::sync("layersEnd", [&] { g_svc->xr->destroyAuxLayers(); });
   if (g_svc->xrEnd) g_svc->xrEnd();
 }
 void xrOnFrame(const v8::FunctionCallbackInfo<v8::Value>& a) { if (a[0]->IsFunction()) g_onFrame.Reset(a.GetIsolate(), a[0].As<v8::Function>()); else g_onFrame.Reset(); }
