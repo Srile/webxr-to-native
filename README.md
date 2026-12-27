@@ -379,7 +379,7 @@ leaves one off carries none of its native code or permissions, and its page does
 | `web.svg` | `false` | SVG images (nanosvg) |
 | `web.serviceWorker` | `false` | `navigator.serviceWorker`; `debug.serviceWorker` logs every load it answers |
 | `web.crossOriginIsolated` | `false` | `crossOriginIsolated` on the page and in workers, as a site's COOP/COEP headers would set it. Engines that pick a threaded build from it (Emscripten pthreads, Wonderland's threads runtime) do so only when it is on; `SharedArrayBuffer`, shared `WebAssembly.Memory` and `WebAssembly.Module` cross to and from workers either way |
-| `network.allow` | `[]` | origins `fetch`, XHR and WebSocket may reach; everything else is refused |
+| `network.allow` | `[]` | origins `fetch`, XHR and WebSocket may reach; everything else is refused. Android and iOS refuse plain HTTP by themselves: an `http://` origin named here (a development server) is let through for its host, no other |
 | `network.webrtc` | `false` | build WebSocket and WebRTC data channels (libdatachannel) into this game; with `media.microphone`, audio tracks too (libsrtp, Opus) |
 | `storage.indexedDB`, `storage.cache` | `false` | IndexedDB, the Cache API (SQLite, under the app's files) |
 | `storage.quotaMB` | `1024` | the origin's databases together; past it a write fails with `QuotaExceededError` |
