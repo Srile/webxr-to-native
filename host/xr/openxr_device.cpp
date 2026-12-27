@@ -5,6 +5,7 @@
 #include "gl/binding_guard.h"
 #ifdef __ANDROID__
 #include <android_native_app_glue.h>
+#include "android/quest_entry.h"
 #endif
 #include <cmath>
 #include <cstring>
@@ -36,7 +37,7 @@ bool OpenXrDevice::createInstance(android_app* app) {
   xrGetInstanceProcAddr(XR_NULL_HANDLE, "xrInitializeLoaderKHR", (PFN_xrVoidFunction*)&initLoader);
   if (initLoader) {
     XrLoaderInitInfoAndroidKHR li{XR_TYPE_LOADER_INIT_INFO_ANDROID_KHR};
-    li.applicationVM = app->activity->vm; li.applicationContext = app->activity->clazz;
+    li.applicationVM = host::quest::javaVm(app); li.applicationContext = host::quest::activityObject(app);
     initLoader((const XrLoaderInitInfoBaseHeaderKHR*)&li);
   }
 #endif
@@ -105,7 +106,7 @@ bool OpenXrDevice::createInstance(android_app* app) {
   XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
 #ifdef __ANDROID__
   XrInstanceCreateInfoAndroidKHR android{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR};
-  android.applicationVM = app->activity->vm; android.applicationActivity = app->activity->clazz;
+  android.applicationVM = host::quest::javaVm(app); android.applicationActivity = host::quest::activityObject(app);
   ci.next = &android;
 #endif
   strncpy(ci.applicationInfo.applicationName, "webxr-host", XR_MAX_APPLICATION_NAME_SIZE - 1);

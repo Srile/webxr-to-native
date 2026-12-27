@@ -466,6 +466,7 @@ leaves one off carries none of its native code or permissions, and its page does
 | `audio.maxNodes` | `512` | the audio graph's node limit |
 | `android.formFactor` | `quest` | `phone` builds a phone APK: no OpenXR, a phone manifest, touch input |
 | `android.frameRate` | `60` | phones: the page's frame rate on a 90/120 Hz display |
+| `android.nonBlockingLifecycle` | `false` | Quest: the activity enters through `host/android/quest_entry.cpp`, whose callbacks do not hold Android's UI thread through a long pass of the page (the stock `native_app_glue` does: on a Quest 3, a key event or an in-page quit during a 9 s pass was an ANR). The UI thread waits at most 1 s for a window the host thread still holds and 1 s for the host's teardown at a quit; the page's saves are written at the host's next safe point when the app is paused (the system's Quit ends a process 1 s after its pause, with the stock glue before a host in a pass has saved); a host that has not ended 5 s after its activity is ended, saves first; no window surface is bound during an XR session. Not yet run through sleep and wake on a headset |
 | `touchControls` | | phones: sticks and buttons drawn over the frame and handed to the page as a standard gamepad (`host/gl/touch_controls.h` has the layout); `showWhen` shows them only while one of the page's elements is visible, `zones` route touches to the page's own touch elements |
 | `steam.appId`, `steam.lib` | | Steamworks (`__native.steam`, host/steam/steam_bind.cpp): the app id and the Steamworks SDK's Android `libsteam_api.so`, packed into the APK and opened at runtime against the device's Steam client (the Steam Frame's Android container provides `libsteamclient.so`) |
 | `debug.inspector`, `debug.port` | `true`, `9229` | the V8 inspector and the debug bridge (off in release builds) |
@@ -564,13 +565,15 @@ ANGLE slice, plus 10 to 17 GB of checkouts. Each archive carries the licences of
 npm run test:runtime                                   # the JS runtime against fake natives (node --test)
 cmake -S host -B build-tests -G Ninja -DHOST_TESTS=ON && ninja -C build-tests
 # no Ninja on PATH? the SDK's: -DCMAKE_MAKE_PROGRAM="$(ls tools/sdk/android/cmake/*/bin/ninja)"
-for t in json_test loop_test gc_policy_test audio_test image_test raster_test gl_queue_test render_models_test anchors_test layers_test camera_test storage_test video_test program_cache_test http_body_test; do build-tests/$t; done
+for t in json_test loop_test gc_policy_test audio_test image_test raster_test gl_queue_test render_models_test anchors_test layers_test camera_test storage_test video_test xr_window_state_test activity_entry_test program_cache_test http_body_test; do build-tests/$t; done
 node tools/test.mjs                                    # on a headset: every app in apps/ against its expected.png
 ```
 
 The native unit tests need the sources `tools/setup-linux.sh --sources` (or `tools/setup.sh`) fetches;
 `storage_test` is built once `tools/setup-storage.sh` has fetched SQLite. `video_test` decodes its clips only where
-pkg-config finds a libvpx; without one it tests the demuxer and the colour conversion alone.
+pkg-config finds a libvpx; without one it tests the demuxer and the colour conversion alone. `activity_entry_test`
+(the Quest activity entry of `android.nonBlockingLifecycle` over the NDK's own `native_app_glue`, libandroid
+stubbed) is built where the NDK is (`tools/setup.sh`), on macOS and Linux.
 `apps/bench` holds IWSDK stress scenes that run unchanged in Quest Browser and on the host, for comparing frame
 costs (`tools/bench.mjs`).
 

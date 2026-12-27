@@ -34,6 +34,8 @@
             android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|density|screenSize|smallestScreenSize|layoutDirection|colorMode|fontWeightAdjustment|grammaticalGender"
             android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
             <meta-data android:name="android.app.lib_name" android:value="webxrhost"/>
+            <!-- The activity's entry: native_app_glue's ANativeActivity_onCreate (NativeActivity's own default), or with host.json android.nonBlockingLifecycle host/android/quest_entry.cpp's, whose callbacks do not hold Android's UI thread for the host thread (tools/pack.mjs). -->
+            <meta-data android:name="android.app.func_name" android:value="${activityEntry}"/>
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="com.oculus.intent.category.VR"/>
