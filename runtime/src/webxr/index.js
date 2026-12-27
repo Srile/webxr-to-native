@@ -7,7 +7,8 @@
 //
 // What the host adds on top of IWER:
 // - XRWebGLLayer: 4x multisampled, sRGB-correct on the Quest compositor, the host's depth texture (layer-target.js)
-// - XRWebGLBinding: projection layers with the host's depth texture and one view (the Vision Pro)
+// - XRWebGLBinding: projection layers with the host's depth texture and one view (the Vision Pro); with host.json
+//   xr.layers the native side of IWER's quad and cylinder layers, and equirect layers (layers.js)
 // - XRSession.initiateRoomCapture (Meta's room setup, XR_FB_scene_capture)
 // - anchors backed by the runtime's spatial anchors, Quest Browser's persistent anchors and its experimental
 //   `shared` reference space (anchors.js)
@@ -27,6 +28,7 @@ import { SceneSource } from './scene.js'
 import { AnchorBridge, XRSharedReferenceSpace, installAnchors } from './anchors.js'
 import { installRenderModels } from './render-models.js'
 import { HostLayerTarget } from './layer-target.js'
+import { installLayers, XREquirectLayer } from './layers.js'
 
 const BASE_FEATURES = ['viewer', 'local', 'local-floor', 'bounded-floor', 'layers', 'hand-tracking',
   'high-fixed-foveation-level', 'medium-fixed-foveation-level', 'low-fixed-foveation-level']  // Quest Browser: initial fixedFoveation
@@ -102,6 +104,7 @@ export function install(g) {
 
   const backend = {
     beginSwapchain(o) {
+      if (o.layer) return layers.create(o)   // a quad, cylinder or equirect layer's own (layers.js)
       if (!nx || typeof nx.begin !== 'function') return null
       const cfg = config()
       const opts = { arraySize: o.arraySize, scale: o.scale, format: o.format }
@@ -248,7 +251,30 @@ export function install(g) {
       if (scalePending) applyScale()
       return super.getViewSubImage(layer, view)
     }
+    // IWER's quad and cylinder layers, cleared on access by native instead of through the page's context (layers.js).
+    // Without host.json xr.layers they throw NotSupportedError, as IWER has it for a host that presents none.
+    createQuadLayer(init) { return layers.created(super.createQuadLayer(layers.init(init)), init) }
+    createCylinderLayer(init) { return layers.created(super.createCylinderLayer(layers.init(init)), init) }
   }
+
+  // Compositor layers beside the projection layer (layers.js; host.json xr.layers): the native side of IWER's
+  // content layers, and equirect layers. Where native offers them (caps().quadLayers: a quad layer is core OpenXR)
+  // the backend gets IWER's layer hooks and the binding createEquirectLayer; nowhere else, so a page's feature test
+  // ('createEquirectLayer' in XRWebGLBinding.prototype) and createQuadLayer's NotSupportedError stay as they were.
+  const layers = installLayers(g, {
+    nx, caps, wrapTexture, log,
+    releaseTexture(tex) { const gl = typeof g.__hostGL === 'function' ? g.__hostGL() : null; if (gl && typeof gl._release === 'function' && tex && tex._name) gl._release('texture', tex) },
+    frameId: () => frameId,
+    // a layer before any projection layer (a loading picture): XR frames drive the window's rAF from here on
+    firstLayer() { if (typeof g.__hostSuspendFlatFrames === 'function') { try { g.__hostSuspendFlatFrames() } catch (e) { log(3, '__hostSuspendFlatFrames failed: ' + e) } } },
+  })
+  const exposeLayers = () => {
+    if (backend.getLayerColorTexture || !nx || typeof nx.layerCreate !== 'function' || typeof nx.setLayers !== 'function' || !caps().quadLayers) return
+    Object.assign(backend, layers.hooks)
+    Object.defineProperty(XRWebGLBinding.prototype, 'createEquirectLayer', { value: function createEquirectLayer(init) { return layers.createEquirect(this, init) }, writable: true, configurable: true, enumerable: false })
+    g.XREquirectLayer = XREquirectLayer
+  }
+  exposeLayers()
 
   // the page sees the standard names (the bundler renames classes that shadow an import)
   Object.defineProperty(XRWebGLLayer, 'name', { value: 'XRWebGLLayer' })
@@ -313,6 +339,7 @@ export function install(g) {
     if (!supported()) return Promise.reject(new DOMException('No XR device is available', 'NotSupportedError'))
     if (!modeOk(mode)) return Promise.reject(new DOMException('"' + mode + '" sessions are not supported on this device', 'NotSupportedError'))
     if (active !== null || pendingPresent !== null || askingScene) return Promise.reject(new DOMException('An immersive session is already active', 'InvalidStateError'))
+    exposeLayers()
     const allowed = featuresFor(mode)
     const required = (init && init.requiredFeatures) || []
     for (let i = 0; i < required.length; i++) {
@@ -356,6 +383,7 @@ export function install(g) {
       }
       swap = null
       opaque = undefined
+      layers.end()
       input.reset()
       if (scene) scene.clear()
       sceneGen = -1
@@ -469,6 +497,7 @@ export function install(g) {
     if (hostFrame.shouldRender && hostFrame.colorTexture && opaque !== undefined && opaque._ctx && typeof opaque._ctx._invalidateOpaqueDepth === 'function' && config().invalidateLayerDepth === true && config().invalidate !== false && !(swap && swap.depthTexture > 0)) {
       try { opaque._ctx._invalidateOpaqueDepth(opaque) } catch (e) { log(3, 'opaque depth invalidate: ' + (e && e.stack || e)) }
     }
+    if (active === session) layers.frameDone(session)
     const rs = session.renderState
     if ((rs.depthNear !== depthNear || rs.depthFar !== depthFar) && nx && typeof nx.setDepthRange === 'function') {
       depthNear = rs.depthNear; depthFar = rs.depthFar

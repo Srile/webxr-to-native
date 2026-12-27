@@ -1,0 +1,8 @@
+{
+  "app": { "name": "hello-fetch", "package": "gg.dmnshd.webxrhost.hellofetch" },
+  "mode": "js",
+  "web": { "origin": "https://app.local", "query": "" },
+  "network": { "allow": ["http://127.0.0.1:8724", "https://example.com", "https://cdn.jsdelivr.net"] },
+  "xr": { "autoEnter": false },
+  "debug": { "inspector": true, "port": 9252 }
+}

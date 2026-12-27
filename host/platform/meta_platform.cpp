@@ -7,6 +7,7 @@
 #include "js/bind.h"
 #include "js/engine.h"
 #include "core/log.h"
+#include <cctype>
 #include <map>
 #include <string>
 #include <vector>
@@ -66,6 +67,8 @@ void pInit(const v8::FunctionCallbackInfo<v8::Value>& a) {
 }
 void pEntitled(const v8::FunctionCallbackInfo<v8::Value>& a) { a.GetReturnValue().Set(promiseFor(a.GetIsolate(), ovr_Entitlement_GetIsViewerEntitled(), "entitled")); }
 void pUser(const v8::FunctionCallbackInfo<v8::Value>& a) { a.GetReturnValue().Set(promiseFor(a.GetIsolate(), ovr_User_GetLoggedInUser(), "user")); }
+// Meta's user proof: a one-time nonce that, with the user id, a backend validates with Meta's user_nonce_validate.
+void pUserProof(const v8::FunctionCallbackInfo<v8::Value>& a) { a.GetReturnValue().Set(promiseFor(a.GetIsolate(), ovr_User_GetUserProof(), "proof")); }
 // The viewer's age category (Meta's Get Age Category API, mandatory for a Mixed Ages listing): "child" | "teen" | "adult" | "unknown".
 void pAge(const v8::FunctionCallbackInfo<v8::Value>& a) { a.GetReturnValue().Set(promiseFor(a.GetIsolate(), ovr_UserAgeCategory_Get(), "age")); }
 void pLbWrite(const v8::FunctionCallbackInfo<v8::Value>& a) { std::string name = bind::string(a, 0); long long score = (long long)bind::num(a, 1); bool force = bind::boolean(a, 3, false); std::string extra = bind::string(a, 2);
@@ -92,6 +95,78 @@ void pIapProducts(const v8::FunctionCallbackInfo<v8::Value>& a) {
 void pIapPurchases(const v8::FunctionCallbackInfo<v8::Value>& a) { a.GetReturnValue().Set(promiseFor(a.GetIsolate(), ovr_IAP_GetViewerPurchases(), "iapPurchases")); }
 void pIapCheckout(const v8::FunctionCallbackInfo<v8::Value>& a) { a.GetReturnValue().Set(promiseFor(a.GetIsolate(), ovr_IAP_LaunchCheckoutFlow(bind::string(a, 0).c_str()), "iapCheckout")); }
 void pIapConsume(const v8::FunctionCallbackInfo<v8::Value>& a) { a.GetReturnValue().Set(promiseFor(a.GetIsolate(), ovr_IAP_ConsumePurchase(bind::string(a, 0).c_str()), "iapConsume")); }
+
+// Friend invites (host.json platform.invites: true; Meta's Group Presence API). Bound only with the setting:
+//   invitePresence(destination, lobby) -> Promise<true>  ovr_GroupPresence_Set (joinable)
+//   invitePanel()       -> Promise<{sent}>  ovr_GroupPresence_LaunchInvitePanel
+//   inviteClear()       -> Promise<true>    ovr_GroupPresence_Clear
+//   inviteArrival()     -> {destination, lobby} | null  Invite/Deeplink launch or JoinIntentReceived notification (taken once)
+// Destinations and lobbies are short words ([A-Za-z0-9_.:-], at most 128); neither is logged and launch users are never read.
+bool g_invites = false;
+bool g_platformUp = false;
+bool g_launchRead = false;
+struct InviteArrival { bool present = false; std::string destination, lobby; };
+InviteArrival g_arrival;
+bool inviteWordOk(const std::string& s) { if (s.empty() || s.size() > 128) return false; for (char c : s) if (!(std::isalnum((unsigned char)c) || c == '_' || c == '-' || c == '.' || c == ':')) return false; return true; }
+v8::Local<v8::Promise> inviteRejected(v8::Isolate* iso, const char* message) {
+  v8::Local<v8::Context> ctx = iso->GetCurrentContext(); auto r = v8::Promise::Resolver::New(ctx).ToLocalChecked();
+  r->Reject(ctx, v8::Exception::Error(bind::str(iso, message))).Check(); return r->GetPromise();
+}
+void keepArrival(const char* destination, const char* lobby, const char* how) {
+  std::string d = destination ? destination : "", l = lobby ? lobby : "";
+  if (!inviteWordOk(d) || !inviteWordOk(l)) return;
+  g_arrival.present = true; g_arrival.destination = d; g_arrival.lobby = l; HOST_LOGI("invites: arrival (%s)", how);
+}
+void readLaunch() {
+  if (g_launchRead || !g_platformUp) return; g_launchRead = true;
+  ovrLaunchDetailsHandle d = ovr_ApplicationLifecycle_GetLaunchDetails(); if (!d) return;
+  ovrLaunchType t = ovr_LaunchDetails_GetLaunchType(d);
+  if (t == ovrLaunchType_Invite || t == ovrLaunchType_Deeplink) keepArrival(ovr_LaunchDetails_GetDestinationApiName(d), ovr_LaunchDetails_GetLobbySessionID(d), t == ovrLaunchType_Invite ? "invite launch" : "deeplink launch");
+  const char* tracking = ovr_LaunchDetails_GetTrackingID(d);
+  if (tracking && *tracking) ovr_ApplicationLifecycle_LogDeeplinkResult(tracking, ovrLaunchResult_Success);
+}
+void pInvitePresence(const v8::FunctionCallbackInfo<v8::Value>& a) {
+  v8::Isolate* iso = a.GetIsolate(); std::string destination = bind::string(a, 0), lobby = bind::string(a, 1);
+  if (!inviteWordOk(destination) || !inviteWordOk(lobby)) { a.GetReturnValue().Set(inviteRejected(iso, "invitePresence: destination and lobby must be short words")); return; }
+  ovrGroupPresenceOptionsHandle o = ovr_GroupPresenceOptions_Create();
+  ovr_GroupPresenceOptions_SetDestinationApiName(o, destination.c_str()); ovr_GroupPresenceOptions_SetLobbySessionId(o, lobby.c_str()); ovr_GroupPresenceOptions_SetIsJoinable(o, true);
+  ovrRequest req = ovr_GroupPresence_Set(o); ovr_GroupPresenceOptions_Destroy(o);
+  a.GetReturnValue().Set(promiseFor(iso, req, "invitePresence"));
+}
+void pInvitePanel(const v8::FunctionCallbackInfo<v8::Value>& a) {
+  v8::Isolate* iso = a.GetIsolate();
+  ovrInviteOptionsHandle o = ovr_InviteOptions_Create(); ovrRequest req = ovr_GroupPresence_LaunchInvitePanel(o); ovr_InviteOptions_Destroy(o);
+  HOST_LOGI("invites: panel opened");
+  a.GetReturnValue().Set(promiseFor(iso, req, "invitePanel"));
+}
+void pInviteClear(const v8::FunctionCallbackInfo<v8::Value>& a) { a.GetReturnValue().Set(promiseFor(a.GetIsolate(), ovr_GroupPresence_Clear(), "inviteClear")); }
+void pInviteArrival(const v8::FunctionCallbackInfo<v8::Value>& a) {
+  v8::Isolate* iso = a.GetIsolate(); v8::Local<v8::Context> ctx = iso->GetCurrentContext();
+  readLaunch();
+  if (!g_arrival.present) { a.GetReturnValue().SetNull(); return; }
+  v8::Local<v8::Object> o = v8::Object::New(iso); bind::setStr(ctx, o, "destination", g_arrival.destination); bind::setStr(ctx, o, "lobby", g_arrival.lobby);
+  g_arrival = InviteArrival(); a.GetReturnValue().Set(o);
+}
+void settleInvite(v8::Isolate* iso, v8::Local<v8::Context> ctx, v8::Local<v8::Promise::Resolver> r, ovrMessageHandle m, const std::string& k) {
+  if (k == "invitePanel") { ovrInvitePanelResultInfoHandle h = ovr_Message_GetInvitePanelResultInfo(m); bool sent = h ? ovr_InvitePanelResultInfo_GetInvitesSent(h) : false;
+    HOST_LOGI("invites: panel closed (%s)", sent ? "sent" : "nothing sent"); v8::Local<v8::Object> o = v8::Object::New(iso); bind::setBool(ctx, o, "sent", sent); r->Resolve(ctx, o).Check(); return; }
+  r->Resolve(ctx, v8::Boolean::New(iso, true)).Check();
+}
+bool inviteTick(ovrMessageHandle m) {
+  if (!g_invites) return false;
+  ovrMessageType type = ovr_Message_GetType(m);
+  if (type == ovrMessage_PlatformInitializeAndroidAsynchronous) { if (!ovr_Message_IsError(m)) g_platformUp = true; return false; }
+  if (type != ovrMessage_Notification_GroupPresence_JoinIntentReceived) return false;
+  ovrGroupPresenceJoinIntentHandle j = ovr_Message_IsError(m) ? nullptr : ovr_Message_GetGroupPresenceJoinIntent(m);
+  if (j) { readLaunch(); keepArrival(ovr_GroupPresenceJoinIntent_GetDestinationApiName(j), ovr_GroupPresenceJoinIntent_GetLobbySessionId(j), "join intent"); }
+  return true;
+}
+void installInvites(v8::Local<v8::Context> ctx, v8::Local<v8::Object> p, HostServices& svc) {
+  g_invites = svc.config && svc.config->at("platform").bo("invites");
+  if (!g_invites) return;
+  bind::fn(ctx, p, "invitePresence", pInvitePresence); bind::fn(ctx, p, "invitePanel", pInvitePanel); bind::fn(ctx, p, "inviteClear", pInviteClear); bind::fn(ctx, p, "inviteArrival", pInviteArrival);
+  HOST_LOGI("platform.invites: friend invites bound");
+}
 
 const char* productType(ovrProductType t) { return t == ovrProductType_DURABLE ? "durable" : t == ovrProductType_CONSUMABLE ? "consumable" : t == ovrProductType_SUBSCRIPTION ? "subscription" : "unknown"; }
 const char* orEmpty(const char* s) { return s ? s : ""; }
@@ -124,9 +199,13 @@ void settle(v8::Isolate* iso, v8::Local<v8::Context> ctx, Pending& p, ovrMessage
   const std::string& k = p.kind;
   if (k == "init") { r->Resolve(ctx, v8::Boolean::New(iso, true)).Check(); return; }
   if (k == "entitled") { r->Resolve(ctx, v8::Boolean::New(iso, true)).Check(); return; }
+  if (k.rfind("invite", 0) == 0) { settleInvite(iso, ctx, r, m, k); return; }
   if (k == "age") { ovrUserAccountAgeCategoryHandle h = ovr_Message_GetUserAccountAgeCategory(m); ovrAccountAgeCategory c = h ? ovr_UserAccountAgeCategory_GetAgeCategory(h) : ovrAccountAgeCategory_Unknown;
     const char* s = c == ovrAccountAgeCategory_Ch ? "child" : c == ovrAccountAgeCategory_Tn ? "teen" : c == ovrAccountAgeCategory_Ad ? "adult" : "unknown"; r->Resolve(ctx, bind::str(iso, s)).Check(); return; }
   if (k == "user") { ovrUserHandle u = ovr_Message_GetUser(m); v8::Local<v8::Object> o = v8::Object::New(iso); bind::setStr(ctx, o, "id", std::to_string(ovr_User_GetID(u))); bind::setStr(ctx, o, "displayName", ovr_User_GetDisplayName(u) ? ovr_User_GetDisplayName(u) : ""); bind::setStr(ctx, o, "oculusId", ovr_User_GetOculusID(u) ? ovr_User_GetOculusID(u) : ""); bind::setStr(ctx, o, "imageUrl", ovr_User_GetImageUrl(u) ? ovr_User_GetImageUrl(u) : ""); r->Resolve(ctx, o).Check(); return; }
+  if (k == "proof") { ovrUserProofHandle h = ovr_Message_GetUserProof(m); const char* nonce = h ? ovr_UserProof_GetNonce(h) : nullptr;
+    if (!nonce || !*nonce) { r->Reject(ctx, v8::Exception::Error(bind::str(iso, "proof: no nonce"))).Check(); return; }
+    r->Resolve(ctx, bind::str(iso, nonce)).Check(); return; }
   if (k == "lbWrite") { ovrLeaderboardUpdateStatusHandle s = ovr_Message_GetLeaderboardUpdateStatus(m); v8::Local<v8::Object> o = v8::Object::New(iso); bind::setBool(ctx, o, "updated", s ? ovr_LeaderboardUpdateStatus_GetDidUpdate(s) : false); r->Resolve(ctx, o).Check(); return; }
   if (k == "lbRead") { ovrLeaderboardEntryArrayHandle arr = ovr_Message_GetLeaderboardEntryArray(m); size_t n = ovr_LeaderboardEntryArray_GetSize(arr); v8::Local<v8::Array> rows = v8::Array::New(iso, (int)n);
     for (size_t i = 0; i < n; ++i) { ovrLeaderboardEntryHandle e = ovr_LeaderboardEntryArray_GetElement(arr, i); v8::Local<v8::Object> o = v8::Object::New(iso); bind::setNum(ctx, o, "rank", ovr_LeaderboardEntry_GetRank(e)); bind::setNum(ctx, o, "score", (double)ovr_LeaderboardEntry_GetScore(e)); bind::setNum(ctx, o, "timestamp", (double)ovr_LeaderboardEntry_GetTimestamp(e));
@@ -153,7 +232,8 @@ void installPlatform(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, H
   if (svc.formFactor == "phone" || id.type != Json::String || id.str.empty()) { HOST_LOGI("no app.metaAppId (a string): navigator.horizon absent"); return; }
   if (!ovr::load()) { HOST_LOGW("Meta Platform SDK loader missing from the APK: navigator.horizon absent"); return; }
   v8::Local<v8::Object> p = bind::obj(ctx, native, "platform");
-  bind::fn(ctx, p, "init", pInit); bind::fn(ctx, p, "entitled", pEntitled); bind::fn(ctx, p, "user", pUser); bind::fn(ctx, p, "ageCategory", pAge);
+  bind::fn(ctx, p, "init", pInit); bind::fn(ctx, p, "entitled", pEntitled); bind::fn(ctx, p, "user", pUser); bind::fn(ctx, p, "userProof", pUserProof); bind::fn(ctx, p, "ageCategory", pAge);
+  installInvites(ctx, p, svc);
   bind::fn(ctx, p, "lbWrite", pLbWrite); bind::fn(ctx, p, "lbRead", pLbRead);
   bind::fn(ctx, p, "achUnlock", pAchUnlock); bind::fn(ctx, p, "achAdd", pAchAdd); bind::fn(ctx, p, "achBits", pAchBits); bind::fn(ctx, p, "achAll", pAchAll);
   bind::fn(ctx, p, "iapProducts", pIapProducts); bind::fn(ctx, p, "iapPurchases", pIapPurchases); bind::fn(ctx, p, "iapCheckout", pIapCheckout); bind::fn(ctx, p, "iapConsume", pIapConsume);
@@ -164,6 +244,7 @@ void platformTick(HostServices& svc) {
   if (!g_inited) return;
   for (;;) {
     ovrMessageHandle m = ovr_PopMessage(); if (!m) break;
+    if (inviteTick(m)) { ovr_FreeMessage(m); continue; }
     ovrRequest req = ovr_Message_GetRequestID(m);
     auto it = g_pending.find(req);
     if (it != g_pending.end()) { v8::Isolate* iso = svc.engine->isolate(); v8::HandleScope hs(iso); v8::Local<v8::Context> ctx = svc.engine->context(); v8::Context::Scope cs(ctx); settle(iso, ctx, it->second, m); g_pending.erase(it); iso->PerformMicrotaskCheckpoint(); }

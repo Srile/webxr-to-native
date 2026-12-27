@@ -21,6 +21,9 @@ def hostMicrophone = project.hasProperty('host.microphone') && project.property(
 // The room's shared space (host.json xr.sharedSpaces): the permissions behind sharing an anchor and finding nearby
 // headsets (src/sharedspaces/AndroidManifest.xml), only for a game that asks. Not on the phone.
 def hostSharedSpaces = !hostPhone && project.hasProperty('host.sharedSpaces') && project.property('host.sharedSpaces') == 'true'
+// Plain HTTP to the http:// origins host.json network.allow names (src/cleartext/AndroidManifest.xml and the network
+// security config tools/pack.mjs writes), only for a game that names one.
+def hostCleartext = project.hasProperty('host.cleartext') && project.property('host.cleartext') == 'true'
 // The Meta Platform SDK loader (third_party/ovr_platform_android, tools/setup.sh) for a game with app.metaAppId: navigator.horizon.
 def hostMetaPlatform = !hostPhone && project.hasProperty('host.metaPlatform') && project.property('host.metaPlatform') == 'true'
 // Android Auto Backup of the app's files (localStorage, IndexedDB, saves), which Meta Cloud Backup syncs: app.cloudBackup.
@@ -65,4 +68,5 @@ androidComponents { onVariants(selector().all()) { variant ->
     if (hostCamera) variant.sources.manifests.addStaticManifestFile(file('src/camera/AndroidManifest.xml').absolutePath)
     if (hostSharedSpaces) variant.sources.manifests.addStaticManifestFile(file('src/sharedspaces/AndroidManifest.xml').absolutePath)
     if (hostTradeCpuForGpu != null && !hostPhone) variant.sources.manifests.addStaticManifestFile(file('src/tradecpu/AndroidManifest.xml').absolutePath)
+    if (hostCleartext) variant.sources.manifests.addStaticManifestFile(file('src/cleartext/AndroidManifest.xml').absolutePath)
 } }

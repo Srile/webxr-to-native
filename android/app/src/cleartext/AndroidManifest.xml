@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Plain HTTP: merged into the Quest's (src/main) or the phone's (src/phone) manifest only for a game whose
+     host.json network.allow names an http:// origin (a development server; android/app/build.gradle, Gradle property
+     host.cleartext). Android refuses cleartext to every host otherwise. The config (written by tools/pack.mjs into
+     build/host-res/xml) lifts that for the hosts of those origins and no other. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application android:networkSecurityConfig="@xml/host_network_security"/>
+</manifest>

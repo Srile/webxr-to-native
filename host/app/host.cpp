@@ -138,6 +138,10 @@ bool Host::startXrInstance() {
   xr_.setRenderModels(config_.at("xr").bo("renderModels", false));
   xr_.setSharedSpaces(config_.at("xr").bo("sharedSpaces", false));
   xr_.setPerfConfig(readPerfConfig(config_.at("xr")));  // before the instance: it says which extensions to ask for
+  // host.json xr.layers (debug.webxr.layers 0|1 over it): WebXR Layers' quad, cylinder and equirect layers.
+  { bool layers = config_.at("xr").bo("layers", false);
+    char v[PROP_VALUE_MAX] = {}; if (__system_property_get("debug.webxr.layers", v) > 0 && (v[0] == '0' || v[0] == '1')) layers = v[0] == '1';
+    xr_.setAuxLayers(layers); }
   if (!xr_.createInstance(app_)) return false;
   xr_.setClockOrigin(loop_.now());
   { const Json& x = config_.at("xr");
@@ -221,6 +225,7 @@ bool Host::startJs() {
   }
   svc_.xrBegin = [this](const Json& o, Json& out) { return xrBegin(o, out); };
   svc_.xrEnd = [this] { xrEnd(); };
+  svc_.xrPresent = [this] { if (!xrActive_) { xrActive_ = true; firstXrFrame_ = true; HOST_LOGI("xr frames start with a compositor layer (no projection swapchain yet)"); } };
   svc_.scenePermission = [this]() -> std::string { sceneAsk_.init(&svc_); return sceneAsk_.state(); };
   svc_.requestScenePermission = [this](std::function<void(bool)> done) {
     scenePageAsked_ = true;  // the page asks before its session starts (webxr/index.js askScene): xrBegin does not again

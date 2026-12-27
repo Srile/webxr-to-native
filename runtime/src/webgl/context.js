@@ -1124,7 +1124,7 @@ export class WebGL2RenderingContext {
   // The projection layer's colour texture (__hostOpaqueTexture) is the runtime's swapchain image: an engine that
   // deletes it as the session ends (Babylon disposing its XR render target) leaves it to the runtime.
   deleteTexture(texture) {
-    if (texture && texture._opaque) return
+    if (texture && (texture._opaque || texture._hostOwned)) return   // _hostOwned: a compositor layer's texture (webxr/layers.js)
     if (texture && this._tex2d) for (let i = 0; i < this._tex2d.length; i++) if (this._tex2d[i] === texture._name) this._tex2d[i] = 0
     return methods.generatedMethods.deleteTexture.call(this, texture)
   }

@@ -18,6 +18,7 @@
 #include "xr/xr_scene.h"
 #include "xr/xr_anchors.h"
 #include "xr/xr_render_models.h"
+#include "xr/xr_layer_record.h"
 
 struct android_app;
 
@@ -49,6 +50,12 @@ struct XrFrameInfo {
   XrPosef viewPose[2] = {}; XrFovf viewFov[2] = {};  // as located, for the projection layer endFrame submits
   uint32_t sceneGeneration = 0;      // bumps when the scene entity list changes (JS refetches it)
 };
+
+// A compositor layer (OpenXrDevice::createAuxLayer; host.json xr.layers; the frame's list is in xr_layer_record.h).
+// width x height: the whole image (both views of a side-by-side or top-bottom layout). arraySize: 2 for a stereo
+// texture array, else 1. format: the internal format of the texture the page draws, GL_RGBA8 or GL_SRGB8_ALPHA8.
+// textureArray: that texture is a TEXTURE_2D_ARRAY (WebXR's textureType 'texture-array'), also with one layer.
+struct AuxLayerDesc { int kind = 0, width = 0, height = 0, arraySize = 1; int64_t format = 0x8058; bool isStatic = false, textureArray = false; };
 
 // srgbView (host.json xr.srgbSwapchain): an sRGB swapchain with alpha whose images the page draws into through
 // RGBA8 views (GL_OES_texture_view), so the sRGB-encoded bytes it writes are stored as they are and the compositor
@@ -115,6 +122,24 @@ class OpenXrDevice {
   void endFrame(const XrFrameInfo& f, bool submit);
   void endFrameGuarded(const XrFrameInfo& f, bool submit);
   void bindGuardFrameDone();
+
+  // Compositor layers beside the projection layer (WebXR Layers: equirect, quad, cylinder; host.json xr.layers). The
+  // runtime composites each on every display refresh from the last submitted frame, whatever the page's frame rate.
+  // The page draws into ONE texture per layer, made here and its own for the layer's life (uploads and framebuffer
+  // draws alike, in the format it asked for); a frame in which the page drew it copies that texture, byte for byte,
+  // into the next image of the layer's sRGB swapchain inside endFrame (acquire, wait, copy, release, back to back).
+  // So nothing waits on the GL thread while the page draws, no image stays acquired between frames (a sleep cannot
+  // strand one), and what the page wrote sRGB-encoded is decoded once, by the compositor. Everything here runs
+  // where the context is current (the GL thread). The layers belong to the page's session: they outlive the
+  // projection swapchain (made before it, or across its re-creation) and go with destroyAuxLayers at the session's
+  // end; one the page destroys goes after two xrEndFrame calls that no longer list it.
+  void setAuxLayers(bool on) { auxEnabled_ = on; }                     // host.json xr.layers; before createInstance
+  bool auxSupported(int kind) const;
+  int createAuxLayer(const AuxLayerDesc& d, uint32_t* texture);        // the layer's id (> 0) and the page's texture; 0 on failure
+  void clearAuxLayer(int id);                                          // its texture to transparent black (clearOnAccess), state kept
+  void destroyAuxLayer(int id);                                        // deferred (above)
+  void setAuxOrder(const float* words, int count);                     // the frame's layers, back to front: count x kAuxStride
+  void destroyAuxLayers();                                             // all of them, now: nothing may be submitted after
 
   // Spaces and bounds
   bool hasStage() const { return stageSpace_ != XR_NULL_HANDLE; }
@@ -271,6 +296,19 @@ class OpenXrDevice {
   float perfMetricsGpuMs_ = -1.0f, perfMetricsCpuMs_ = -1.0f, perfMetricsGpuUtil_ = -1.0f;
   double perfStatGpuSum_ = 0.0, perfStatCpuSum_ = 0.0, perfStatUtilSum_ = 0.0;
   int perfStatGpuCount_ = 0, perfStatCpuCount_ = 0, perfStatUtilCount_ = 0;
+  // dirty: the page drew the texture and it is not in the swapchain yet. waiting: an image is acquired and its wait
+  // timed out (waited again at the next frame, never acquired twice). shown: an image has been released, so the
+  // layer may be listed. warned: its bad pose or shape was logged (once); stalled: its acquire or wait failing was.
+  struct AuxLayer {
+    int id = 0, kind = 0, width = 0, height = 0, depth = 1, unlisted = 0; uint32_t index = 0;
+    bool isStatic = false, textureArray = false, dirty = false, waiting = false, shown = false, dead = false, warned = false, stalled = false, copied = false;
+    XrSwapchain swapchain = XR_NULL_HANDLE; std::vector<uint32_t> images; uint32_t texture = 0;
+  };
+  std::vector<AuxLayer> aux_; float auxOrder_[(kAuxMax + 1) * kAuxStride] = {}; int auxCount_ = 0, auxNextId_ = 1, auxSubmitted_ = 0;
+  bool auxEnabled_ = false, extEquirect2_ = false, extCylinder_ = false; uint32_t auxFbo_ = 0, maxLayers_ = 16, maxScW_ = 0, maxScH_ = 0;
+  XrResult endResult_ = XR_SUCCESS;  // the last xrEndFrame's, logged when it changes (not every frame)
+  AuxLayer* auxById(int id) { for (auto& a : aux_) if (a.id == id) return &a; return nullptr; }
+  void commitAux(AuxLayer& a);
   XrInput input_;
   XrRenderModels renderModels_; bool extRenderModel_ = false, extInteractionModel_ = false;
   XrScene scene_; SceneExtensions sceneExt_; bool blendAlpha_ = false, unpremultiplied_ = false;
