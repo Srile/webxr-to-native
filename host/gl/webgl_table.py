@@ -679,8 +679,7 @@ def emit_fast(row):
     elif kind == 'cb': params += ['v8::Local<v8::Value> arr', 'uint32_t off']
     if kind in ('uv', 'um', 'av', 'cb'): params += ['v8::FastApiCallbackOptions& o']
     plist = ', '.join(('(const void*)(intptr_t)p%d' % i) if k == 'ptr' else 'p%d' % i for i, (k, _) in enumerate(argl))
-    has_ptr = any(k in ('p', 'ptr') for k, _ in argl)
-    S = (lambda e: e) if (q and not has_ptr) else (lambda e: 'GLQ_SYNC(%s)' % e)
+    S = (lambda e: e) if (q and not has_wide(argl)) else (lambda e: 'GLQ_SYNC(%s)' % e)
     out = ['#if HOST_FAST_API', 'static %s ff_%s(%s) {' % (FAST_RET[ret], js, ', '.join(params))]
     w = out.append
     out.extend(pre)
@@ -853,6 +852,11 @@ def emit_queue_decoder():
     return out
 
 
+def has_wide(argl):
+    """A GLintptr / GLsizeiptr argument: past 2^31 - 1 the row's command does not fit the ring (emit_queue_branch)."""
+    return any(k == 'p' for k, _ in argl)
+
+
 def emit_queue_branch(row, argl):
     """The queued branch of a C++ native (after its arguments are read): records the command and returns."""
     js, gl, args, ret = row[:4]
@@ -860,12 +864,18 @@ def emit_queue_branch(row, argl):
     op = queue_ops()[js]
     out = []
     w = out.append
-    ptrs = [i for i, (k, _) in enumerate(argl) if k in ('p', 'ptr')]
-    if ptrs and q in ('plain', 'ext', 'del'):
-        w('  if (%s) { wgl::synthError(GL_INVALID_VALUE); return; }' % ' || '.join('p%d < 0' % i for i in ptrs))
+    # Byte offsets and sizes (int64_t here, one 32-bit word in the ring). WebGL's error for one it cannot take is
+    # INVALID_VALUE, raised here: negative, and for an offset GL takes as a pointer ('ptr') anything past 2^31 - 1
+    # too (what a browser answers). Such an offset must never reach the driver: with no buffer bound GL reads it as
+    # an address in this process. A GLintptr ('p') past 2^31 - 1 is only a number to GL: it skips the ring and
+    # goes down as it is, through GLQ_SYNC (has_wide), so GL's own range check against the buffer answers.
+    wide = [i for i, (k, _) in enumerate(argl) if k in ('p', 'ptr')]
+    if wide and q in ('plain', 'ext', 'del'):
+        bad = ['p%d < 0' % i + (' || p%d > 0x7fffffff' % i if argl[i][0] == 'ptr' else '') for i in wide]
+        w('  if (%s) { wgl::synthError(GL_INVALID_VALUE); return; }' % ' || '.join(bad))
     guard = '  if (glq::active() && !glq::onGLThread()'
-    for i in ptrs:
-        guard += ' && p%d <= 0x7fffffff' % i
+    for i in wide:
+        if argl[i][0] == 'p': guard += ' && p%d <= 0x7fffffff' % i
     guard += ') {'
     if q in ('plain', 'ext', 'del'):
         words = [word_expr(k, o, 'p%d' % i) for i, (k, o) in enumerate(argl)]
@@ -915,8 +925,9 @@ def emit_cpp():
         b = body.append
         b('static void f_%s(const Args& a) {' % js)
         q = queue_kind(row)
-        has_ptr = any(k in ('p', 'ptr') for k, _ in argl)
-        S = (lambda e: e) if (q and not has_ptr) else (lambda e: 'GLQ_SYNC(%s)' % e)   # a queued row's direct call runs where it is (ptr fallbacks > 2^31 sync to GL thread)
+        # a queued row's direct call runs where it is (the queue off, or already on the GL thread), except a row with
+        # a GLintptr: a value too wide for the ring's word falls through to it on the JS thread (emit_queue_branch)
+        S = (lambda e: e) if (q and not has_wide(argl)) else (lambda e: 'GLQ_SYNC(%s)' % e)
         needs_iso = any(k == 'str' for k, _ in argl) or any(x in gl for x in ('uv:', 'um:', 'av:', 'cb:'))
         if needs_iso: b('  v8::Isolate* iso = a.GetIsolate(); (void)iso;')
         for i, (k, o) in enumerate(argl):
