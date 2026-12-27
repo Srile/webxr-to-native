@@ -317,6 +317,25 @@ re-attaches the renderbuffer in the bound draw / read framebuffers (crbug.com/69
 attached). The two C++ ones are wired through `webgl_table.py` `CALL_AS` / `AFTER`, so the GL thread's decoder and
 both direct paths take them.
 
+Ours, found on the Quest 3 (Adreno 740, Horizon OS v210) with `apps/hello-detach`: with fixed foveation on the
+swapchain, emptying a framebuffer's attachment point that holds the XR swapchain image while draws or a clear into
+it are unflushed crashes the driver at the runtime's next fence sync (SIGSEGV in `libGLESv2_adreno.so` under
+`xrEndFrame`). It happens with a null texture in every attach form (`framebufferTexture2D`, `…TextureLayer`,
+`…Texture2DMultisampleEXT`, `…TextureMultiviewOVR`, `…TextureMultisampleMultiviewOVR`), with
+`framebufferRenderbuffer(…, null)` and with a deleted texture, GL thread on, off or pipelined; not with foveation
+off, not after a `flush`, not when the framebuffer is deleted instead, not when another texture takes the point.
+So on Adreno (`_adreno`, from `GL_RENDERER`) `_beforeAttach` (context.js) sends a `flush` ahead of such a call,
+and ahead of the runtime's own re-attach in a frame that has no image; the call itself goes to GL as the page
+made it, so what the page reads back (`checkFramebufferStatus`, `getFramebufferAttachmentParameter`) is GL's
+state. Other drivers get no flush.
+
+The records of where the XR image is attached (`_noteAttach`; the pipelined list `g_xrAttach` in
+`host/gl/webgl_bind.cpp` mirrors them) follow the page: a point the page emptied keeps its record, so the next
+frame attaches the new image there and clears it (a page that attaches and detaches every frame keeps the
+frame-start clear); a point given another texture or a renderbuffer loses it, and so does a deleted framebuffer
+(its name is free for the next one). `_xrTex` is the session's opaque texture, set by the first attach and
+cleared when the session ends.
+
 ## Deliberately not done
 
 - No index-range validation on `drawElements` (the browser's

@@ -89,7 +89,10 @@ Steady frames allocate nothing on the host side; IWER's host path allocates abou
   read back on the JS thread. On by default, as a browser clears it: three.js never clears in a session with depth
   sensing (no background pass) and Wonderland's opaque passes never clear depth; `xr.clearFrame: false` opts out. The
   same goes for projection layers: each frame every framebuffer the opaque `colorTexture` is attached to (MSRTT
-  included) is cleared, colour, depth and stencil, right after it is re-attached (`context.js _clearOpaque`).
+  included) is cleared, colour, depth and stencil, right after it is re-attached (`context.js _clearOpaque`). A
+  page that detaches the texture after drawing still gets both the next frame (its detach is real, the record of
+  where it was stays); one that puts something else on the point, or deletes the framebuffer, ends them there.
+  On Adreno the detach is preceded by a flush (webgl/README.md, driver workarounds; `apps/hello-detach`).
 
 - `XRWebGLBinding` (a subclass of IWER's `XRHostWebGLBinding`): a `'texture'` projection layer gets the host's
   depth texture as `depthStencilTexture` (vision) and, with one view, one sub-image over the whole image.

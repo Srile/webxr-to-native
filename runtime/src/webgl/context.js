@@ -86,12 +86,14 @@ export class WebGL2RenderingContext {
     this._scratch = new UploadScratch()
     this._currentProgram = null
     this._srgbRawFb = null  // an sRGB XRWebGLLayer's framebuffer (bindFramebuffer)
+    this._xrTex = null      // the XR swapchain's opaque colour texture, set in _noteAttach (null: none, or its session ended)
     this._lost = false
     this._lostErrorPending = false
     this._jsError = 0   // _error: a WebGL error raised on the JS side (GL.NO_ERROR = none)
     const extString = typeof native.extensions === 'function' ? native.extensions() : ''
     this._glExt = new Set(String(extString || '').split(/\s+/).filter(Boolean))
     this._glVersion = parseGLVersion(typeof native.getString === 'function' ? native.getString(GL.VERSION) : '')
+    this._adreno = typeof native.getString === 'function' && /Adreno/.test(String(native.getString(GL.RENDERER) || ''))  // _beforeAttach
     this._extTable = buildExtensionTable(this)
     this._extObjects = new Map()
     this._supported = null
@@ -318,33 +320,41 @@ export class WebGL2RenderingContext {
   // Each XR frame starts with the bindings the page left: the host unbinds for the submit and binds them again as
   // soon as it returns (app/host.cpp submitKeepingPageFb), so the recorded FB stays true and nothing is reset here.
   __hostXrFrameStart() {}
-  // The page puts something else (or nothing) where the XR swapchain image is attached, on the bound framebuffer.
-  // The record goes (otherwise the image would be re-attached there on the next frame). Answers true for a detach
-  // (texture null): that call must NOT reach GL. Quest 3's Adreno driver (V@0837), with fixed foveation on, reads
-  // the colour attachment of a framebuffer it has drawn into when the next fence sync flushes (the runtime creates
-  // one in xrEndFrame) and crashes (SIGSEGV) on a missing attachment. Keeping the last image attached instead is
-  // harmless and replaced by whatever the page attaches next.
-  _leaveOpaque(target, attachment, texture) {
+  // The page is about to put GL name `name` (0: nothing) on `attachment` of the framebuffer bound to `target`, with
+  // any of the attach calls. Where the XR swapchain image sits on that point:
+  // - nothing (a null texture or renderbuffer, a deleted object): on Adreno the pending work is flushed first.
+  //   Quest 3's driver (Adreno 740, Horizon OS v210), with fixed foveation on the swapchain, crashes (SIGSEGV in
+  //   libGLESv2_adreno under xrEndFrame's fence sync) when a framebuffer's foveated colour image is detached while
+  //   draws or a clear into it are still unflushed. Seen with every attach form and framebufferRenderbuffer, with
+  //   the GL thread on, off and pipelined; never with foveation off, with a flush first, when the framebuffer is
+  //   deleted instead, or when another texture takes the point (apps/hello-detach). The detach itself goes to GL as
+  //   the page asked, and the record stays: the image is attached there again and cleared at the next frame's start,
+  //   as before, for a page that attaches and detaches every frame.
+  // - something else (`object` is not the image's texture; a renderbuffer's name may equal the image's): the record
+  //   goes, or the next frame would put the image back over what the page attached.
+  _beforeAttach(target, attachment, name, object) {
     const x = this._xrTex
-    if (!x || texture === x || this._reattaching || x._attachments.length === 0) return false
+    if (x === null || this._reattaching || x._attachments.length === 0) return
     const list = x._attachments, fbo = this._boundFb(target)
-    let had = false
-    for (let i = list.length - 1; i >= 0; i--) if (list[i].fbo === fbo && list[i].attachment === attachment) { list.splice(i, 1); had = true }
-    return had && !texture
-  }
-  // A framebuffer holding the XR swapchain image is deleted: flush what was drawn into it first (the same driver
-  // hazard: no pending work for it may outlive the framebuffer), and drop its records (a freed name may be reused).
-  deleteFramebuffer(framebuffer) {
-    this._ensureCurrent()
-    if (!framebuffer || framebuffer._name === 0) return
-    const x = this._xrTex
-    if (x && x._attachments.length) {
-      const list = x._attachments, fbo = framebuffer._name
-      let had = false
-      for (let i = list.length - 1; i >= 0; i--) if (list[i].fbo === fbo) { list.splice(i, 1); had = true }
-      if (had) N.flush()
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].fbo !== fbo || list[i].attachment !== attachment) continue
+      if (name === 0) { if (this._adreno) N.flush() } else if (object !== x) { list[i] = list[list.length - 1]; list.pop() }
+      return
     }
-    N.deleteFramebuffer(framebuffer._name); this._release('framebuffer', framebuffer)
+  }
+  framebufferRenderbuffer(target, attachment, renderbuffertarget, renderbuffer) {
+    if (this._xrTex !== null) { this._ensureCurrent(); this._beforeAttach(target, attachment, renderbuffer ? renderbuffer._name : 0, renderbuffer) }
+    return methods.generatedMethods.framebufferRenderbuffer.call(this, target, attachment, renderbuffertarget, renderbuffer)
+  }
+  // A deleted framebuffer's records go with it: its name is free for another framebuffer, which the next frame would
+  // otherwise attach the image to and clear. (Deleting one that was drawn into needs no flush: see _beforeAttach.)
+  deleteFramebuffer(framebuffer) {
+    const x = this._xrTex
+    if (x !== null && framebuffer && framebuffer._name !== 0) {
+      const list = x._attachments, fbo = framebuffer._name
+      for (let i = list.length - 1; i >= 0; i--) if (list[i].fbo === fbo) { list[i] = list[list.length - 1]; list.pop() }
+    }
+    return methods.generatedMethods.deleteFramebuffer.call(this, framebuffer)
   }
   _noteAttach(texture, rec) {
     if (!texture || !texture._opaque || this._reattaching) return
@@ -359,6 +369,7 @@ export class WebGL2RenderingContext {
     if (tex._lastName === name) return
     tex._lastName = name
     if (!tex._attachments.length) return
+    if (name === 0 && this._adreno) N.flush()  // no image this frame: the runtime's own detach (_beforeAttach)
     this._reattaching = true
     // With the GL thread on, the bindings are saved and restored there (no getParameter round trip every frame).
     const onThread = typeof N.glqSaveFb === 'function'
@@ -396,14 +407,16 @@ export class WebGL2RenderingContext {
   }
   framebufferTexture2D(target, attachment, textarget, texture, level) {
     this._ensureCurrent()
-    if (this._leaveOpaque(target, attachment, texture)) return
-    N.framebufferTexture2D(target, attachment, textarget, texture ? texture._name : 0, level)
+    const name = texture ? texture._name : 0
+    this._beforeAttach(target, attachment, name, texture)
+    N.framebufferTexture2D(target, attachment, textarget, name, level)
     this._noteAttach(texture, { kind: '2d', target, attachment, textarget, level, fbo: 0 })
   }
   framebufferTextureLayer(target, attachment, texture, level, layer) {
     this._ensureCurrent()
-    if (this._leaveOpaque(target, attachment, texture)) return
-    N.framebufferTextureLayer(target, attachment, texture ? texture._name : 0, level, layer)
+    const name = texture ? texture._name : 0
+    this._beforeAttach(target, attachment, name, texture)
+    N.framebufferTextureLayer(target, attachment, name, level, layer)
     this._noteAttach(texture, { kind: 'layer', target, attachment, level, layer, fbo: 0 })
   }
   bindFramebuffer(target, framebuffer) {

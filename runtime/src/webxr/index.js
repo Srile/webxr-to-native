@@ -329,6 +329,7 @@ export function install(g) {
     session.addEventListener('end', () => {
       if (active === session) active = null
       swap = null
+      if (opaque !== undefined && opaque._ctx && opaque._ctx._xrTex === opaque) opaque._ctx._xrTex = null  // and its attachment records
       opaque = undefined
       input.reset()
       if (scene) scene.clear()
