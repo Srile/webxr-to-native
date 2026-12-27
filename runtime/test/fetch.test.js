@@ -16,8 +16,8 @@ function sandbox(over) {
 
 test('fetch rejects with TypeError on mid-body timeout, reset or truncation error', async () => {
   for (const err of [
-    'java.net.SocketTimeoutException: Read timed out',
-    'java.net.SocketException: Connection reset',
+    'read failed',
+    'stream open failed',
     'truncated body: got 400 of 1000 bytes',
   ]) {
     const g = sandbox({

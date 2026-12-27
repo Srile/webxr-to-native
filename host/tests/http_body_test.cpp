@@ -38,13 +38,13 @@ static void testMidBodyTimeoutRejects() {
       dst.append(256, 'A');
       return 256;
     }
-    err = "java.net.SocketTimeoutException: Read timed out";
+    err = "read failed";  // what net/http.cpp gives for a read that threw (a timeout, a reset)
     return -2;
   });
   assert(!ok);
   assert(res.status == 0);
   assert(res.body.empty());
-  assert(res.error.find("SocketTimeoutException") != std::string::npos);
+  assert(res.error == "read failed");
 }
 
 static void testMidBodyConnectionResetRejects() {
@@ -57,13 +57,12 @@ static void testMidBodyConnectionResetRejects() {
       dst.append("partial-chunk");
       return 13;
     }
-    err = "java.net.SocketException: Connection reset";
-    return -2;
+    return -2;  // no text: the fallback
   });
   assert(!ok);
   assert(res.status == 0);
   assert(res.body.empty());
-  assert(res.error.find("Connection reset") != std::string::npos);
+  assert(res.error == "body read failed");
 }
 
 static void testCleanEofTruncationAgainstContentLength() {
