@@ -77,6 +77,7 @@ export function makeFrame({ time = 1000, colorTex = 7, viewCount = 2, width = 16
   setView(f, 1, [0.032, 1.6, 0])
   setLocal(f, [0, 0, 0])
   f[F.RATE] = rate; f[F.BASE_KIND] = 1
+  f[F.APP_GPU_MS] = -1; f[F.APP_CPU_MS] = -1; f[F.GPU_UTIL] = -1  // as the host: no metrics being read
   return f
 }
 

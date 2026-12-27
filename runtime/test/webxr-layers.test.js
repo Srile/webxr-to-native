@@ -367,3 +367,181 @@ test('projection layer: each visible frame re-points the opaque colorTexture, th
     await s.end()
   }
 })
+
+test('XRWebGLBinding projection layer: depth+stencil invalidated after the draws only for a game that asks (xr.invalidateLayerDepth)', async () => {
+  async function runCase(cfg, extra, textureType = 'texture-array') {
+    const h = harness(cfg, extra)
+    const inv = []
+    h.g.__hostOpaqueTexture = (getName) => ({
+      get _name() { return getName() },
+      _attachments: [{ fbo: 42 }],
+      _ctx: {
+        _reattachOpaque() {},
+        _clearOpaque() {},
+        _invalidateOpaqueDepth(tex) { inv.push(tex._name) },
+      },
+    })
+    const s = await h.session()
+    const gl = fakeGL()
+    const binding = new h.g.XRWebGLBinding(s, gl)
+    const layer = binding.createProjectionLayer({ textureType })
+    s.updateRenderState({ layers: [layer] })
+    const floor = await s.requestReferenceSpace('local-floor')
+    s.requestAnimationFrame((_t, frame) => {
+      const pose = frame.getViewerPose(floor)
+      binding.getViewSubImage(layer, pose.views[0])
+    })
+    h.frame[F.COLOR_TEX] = 7
+    h.tick()
+    return inv
+  }
+
+  assert.equal((await runCase({}, {})).length, 0, 'by default the page\'s depth is left alone, as before')
+  assert.equal((await runCase({ invalidateLayerDepth: true }, {})).length, 1, 'asked for: invalidated after a frame that renders')
+  assert.equal((await runCase({ invalidateLayerDepth: true, invalidate: false }, {})).length, 0, 'xr.invalidate: false turns every invalidation off')
+  assert.equal((await runCase({ invalidateLayerDepth: true }, { beginResult: { width: 1680, height: 1760, rates: [90], rate: 90, hasStage: true, stageWidth: 2, stageDepth: 2, hands: false, depthTexture: 99 } }, 'texture')).length, 0, 'host-owned depthTexture (Vision Pro) is never invalidated')
+})
+
+// One frame as the host runs it: the offered rect in, the answer slots cleared, the callbacks, the answer read back.
+function scaleFrame(h, want) {
+  for (let i = 0; i < 4; i++) { h.frame[F.WANT_RECT + i] = want[i]; h.frame[F.TOLD_RECT + i] = 0 }
+  h.tick()
+  return Array.from(h.frame.subarray(F.TOLD_RECT, F.TOLD_RECT + 4))
+}
+const rectOf = (v) => [v.x, v.y, v.width, v.height]
+
+test('dynamic scale, projection layer: the offered rect reaches the sub-image viewports when the page asks for them, and the host is told the rect the page holds', async () => {
+  for (const textureType of ['texture-array', 'texture']) {
+    const sbs = textureType === 'texture'
+    const h = harness({}, sbs ? { beginResult: { width: 3360, height: 1760, rates: [72], rate: 72, hasStage: true, stageWidth: 2, stageDepth: 2, hands: false } } : {})
+    const gl = fakeGL()
+    const s = await h.session()
+    const ref = await s.requestReferenceSpace('local')
+    const binding = new h.g.XRWebGLBinding(s, gl)
+    const layer = binding.createProjectionLayer({ textureType })
+    s.updateRenderState({ layers: [layer] })
+    const eyeW = sbs ? h.ctx.swap.width / 2 : h.ctx.swap.width, eyeH = h.ctx.swap.height
+    assert.equal(eyeW, 1680); assert.equal(eyeH, 1760)
+    let seen = null, reads = true
+    const raf = () => s.requestAnimationFrame((_t, frame) => {
+      raf()
+      if (!reads) return
+      const pose = frame.getViewerPose(ref)
+      seen = pose.views.map((v) => rectOf(binding.getViewSubImage(layer, v).viewport))
+    })
+    raf()
+    const full = [[0, 0, eyeW, eyeH], [sbs ? eyeW : 0, 0, eyeW, eyeH]]
+    // nothing offered: full viewports, nothing told, and no __hostXrPerf on the page
+    assert.deepEqual(scaleFrame(h, [0, 0, 0, 0]), [0, 0, 0, 0])
+    assert.deepEqual(seen, full)
+    assert.equal(h.g.__hostXrPerf, undefined)
+    // 0.8 offered: both eyes' viewports in the same frame, the same rect told back
+    assert.deepEqual(scaleFrame(h, [0, 0, 1344, 1408]), [0, 0, 1344, 1408])
+    assert.deepEqual(seen, [[0, 0, 1344, 1408], [sbs ? eyeW : 0, 0, 1344, 1408]])
+    assert.equal(h.g.__hostXrPerf.scale, 0.8); assert.equal(h.g.__hostXrPerf.renderW, 1344); assert.equal(h.g.__hostXrPerf.renderH, 1408)
+    // an offset rect (x, y inside the eye)
+    assert.deepEqual(scaleFrame(h, [160, 176, 1344, 1408]), [160, 176, 1344, 1408])
+    assert.deepEqual(seen, [[160, 176, 1344, 1408], [(sbs ? eyeW : 0) + 160, 176, 1344, 1408]])
+    // a page that does not ask this frame draws with the viewports it has: that rect is told, not the new offer
+    reads = false
+    assert.deepEqual(scaleFrame(h, [0, 0, 1512, 1584]), [160, 176, 1344, 1408])
+    assert.deepEqual(scaleFrame(h, [0, 0, 0, 0]), [160, 176, 1344, 1408])
+    assert.deepEqual(rectOf(heldViewport(layer, 0)), [160, 176, 1344, 1408])
+    // asking again takes the current offer; back at the whole eye nothing is told (the slots stay zero)
+    reads = true
+    assert.deepEqual(scaleFrame(h, [0, 0, 1512, 1584]), [0, 0, 1512, 1584])
+    assert.deepEqual(scaleFrame(h, [0, 0, 0, 0]), [0, 0, 0, 0])
+    assert.deepEqual(seen, full)
+    assert.equal(h.g.__hostXrPerf.scale, 1)
+    // an offer that does not fit inside the eye is the whole eye
+    for (const bad of [[0, 0, eyeW + 16, eyeH], [400, 0, 1344, 1408], [0, 400, 1344, 1408], [-16, 0, 1344, 1408], [0, 0, 1344, 0]]) {
+      assert.deepEqual(scaleFrame(h, bad), [0, 0, 0, 0], JSON.stringify(bad))
+      assert.deepEqual(seen, full)
+    }
+    // a layer made while scaled starts with the rect the page holds
+    scaleFrame(h, [0, 0, 1344, 1408])
+    const second = binding.createProjectionLayer({ textureType })
+    assert.deepEqual(rectOf(heldViewport(second, 1)), [sbs ? eyeW : 0, 0, 1344, 1408])
+    await s.end()
+    assert.equal(h.g.__hostXrPerf.scale, 1)
+  }
+})
+// the viewport objects themselves, without a read through the binding (which would take the offer)
+function heldViewport(layer, i) { return Object.getOwnPropertySymbols(layer).map((k) => layer[k]).find((p) => p && p.subImages).subImages[i].viewport }
+
+test('dynamic scale, XRWebGLLayer: getViewport hands out the offered rect in each half of the framebuffer; the framebuffer keeps its size', async () => {
+  const h = harness({}, { beginResult: { width: 3360, height: 1760, rates: [72], rate: 72, hasStage: true, stageWidth: 2, stageDepth: 2, hands: false } })
+  const s = await h.session()
+  const gl = fakeGL()
+  const layer = new h.g.XRWebGLLayer(s, gl, { antialias: false })
+  s.updateRenderState({ baseLayer: layer })
+  const ref = await s.requestReferenceSpace('local')
+  let seen = null, objs = null, reads = true
+  const raf = () => s.requestAnimationFrame((_t, frame) => {
+    raf()
+    if (!reads) return
+    const views = frame.getViewerPose(ref).views
+    const vps = views.map((v) => layer.getViewport(v))
+    if (objs) assert.ok(vps[0] === objs[0] && vps[1] === objs[1], 'the same XRViewport objects every frame')
+    objs = vps
+    seen = vps.map(rectOf)
+  })
+  raf()
+  const full = [[0, 0, 1680, 1760], [1680, 0, 1680, 1760]]
+  assert.deepEqual(scaleFrame(h, [0, 0, 0, 0]), [0, 0, 0, 0])
+  assert.deepEqual(seen, full)
+  assert.deepEqual(scaleFrame(h, [0, 0, 1344, 1408]), [0, 0, 1344, 1408])
+  assert.deepEqual(seen, [[0, 0, 1344, 1408], [1680, 0, 1344, 1408]])
+  assert.equal(layer.framebufferWidth, 3360); assert.equal(layer.framebufferHeight, 1760)
+  assert.deepEqual(scaleFrame(h, [160, 176, 1344, 1408]), [160, 176, 1344, 1408])
+  assert.deepEqual(seen, [[160, 176, 1344, 1408], [1840, 176, 1344, 1408]])
+  // a page that read its viewports once (an engine caching them) keeps that rect, and that is what the host submits
+  reads = false
+  for (let i = 0; i < 3; i++) assert.deepEqual(scaleFrame(h, [0, 0, 1512, 1584]), [160, 176, 1344, 1408])
+  assert.deepEqual(objs.map(rectOf), [[160, 176, 1344, 1408], [1840, 176, 1344, 1408]])
+  reads = true
+  assert.deepEqual(scaleFrame(h, [0, 0, 0, 0]), [0, 0, 0, 0])
+  assert.deepEqual(seen, full)
+  // a second layer made while scaled starts with the rect the page holds
+  scaleFrame(h, [0, 0, 1512, 1584])
+  const other = new h.g.XRWebGLLayer(s, gl, { antialias: false })
+  s.updateRenderState({ baseLayer: other })
+  reads = false
+  assert.deepEqual(scaleFrame(h, [0, 0, 1512, 1584]), [0, 0, 1512, 1584])
+  await s.end()
+})
+
+test('__hostXrPerf: there once the host sends metrics, rewritten in place, reset when the session ends', async () => {
+  const h = harness()
+  const gl = fakeGL()
+  h.g.__hostGL = () => gl
+  const s = await h.session()
+  const ref = await s.requestReferenceSpace('local')
+  const binding = new h.g.XRWebGLBinding(s, gl)
+  const layer = binding.createProjectionLayer({ textureType: 'texture-array' })
+  s.updateRenderState({ layers: [layer] })
+  const raf = () => s.requestAnimationFrame((_t, frame) => { raf(); binding.getViewSubImage(layer, frame.getViewerPose(ref).views[0]) })
+  raf()
+  h.tick()
+  assert.equal(h.g.__hostXrPerf, undefined, 'no metrics, no scale: the page sees no new global')
+  h.frame[F.APP_GPU_MS] = 7.25; h.frame[F.APP_CPU_MS] = 4.5; h.frame[F.GPU_UTIL] = 62
+  scaleFrame(h, [0, 0, 1512, 1584])
+  const perfRef = h.g.__hostXrPerf
+  assert.ok(perfRef && typeof perfRef === 'object')
+  assert.equal(perfRef.available, true)
+  assert.equal(perfRef.appGpuTimeMs, 7.25)
+  assert.equal(perfRef.appCpuTimeMs, 4.5)
+  assert.equal(perfRef.gpuUtilPct, 62)
+  assert.equal(perfRef.renderW, 1512)
+  assert.equal(perfRef.renderH, 1584)
+  assert.equal(perfRef.scale, 0.9)
+  h.frame[F.APP_GPU_MS] = 8.5
+  scaleFrame(h, [0, 0, 0, 0])
+  assert.equal(h.g.__hostXrPerf, perfRef, 'updates preallocated object in place with zero per-frame allocations')
+  assert.equal(perfRef.appGpuTimeMs, 8.5)
+  assert.equal(perfRef.scale, 1); assert.equal(perfRef.renderW, 1680); assert.equal(perfRef.renderH, 1760)
+  await s.end()
+  assert.equal(perfRef.available, false)
+  assert.equal(perfRef.appGpuTimeMs, -1)
+  assert.equal(perfRef.appCpuTimeMs, -1)
+})

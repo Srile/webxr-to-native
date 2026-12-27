@@ -30,6 +30,7 @@
 #include <thread>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace host {
@@ -55,8 +56,54 @@ static Host* g_pipeHost = nullptr;
 static XrFrameInfo g_glFrame;
 static bool g_glBegun = false;
 enum : uint32_t { kOpXrBegin = 40, kOpXrEnd = 41 };
-struct PipeEnd { XrTime displayTime; uint32_t shouldRender; uint32_t pad; XrPosef pose[2]; XrFovf fov[2]; };
+struct PipeEnd { XrTime displayTime; uint32_t shouldRender; int32_t rect[4]; uint32_t pad; XrPosef pose[2]; XrFovf fov[2]; };  // rect: XrFrameInfo::toldRect
 constexpr uint32_t kPipeEndWords = (uint32_t)((sizeof(PipeEnd) + 3) / 4);
+
+// host.json xr.perf (and xr.layerSettings), README. With nothing set this is the governor as it always was: BOOST
+// over a window with 5% of its frames missed, back after 5 windows under that. The metrics, the stricter hysteresis,
+// the GPU gate, the dynamic scale and the sharpening are each asked for; debug.webxr.scale / .sharpen / .perfmetrics
+// override them for one launch (adb shell setprop), so one APK serves an A/B.
+static PerfConfig readPerfConfig(const Json& x) {
+  const Json& p = x.at("perf"); PerfConfig pc;
+  std::string lvl = p.s("start", "sustained_high");
+  pc.startLevel = lvl == "boost" ? XR_PERF_SETTINGS_LEVEL_BOOST_EXT : lvl == "sustained_low" ? XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT : lvl == "power_savings" ? XR_PERF_SETTINGS_LEVEL_POWER_SAVINGS_EXT : XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT;
+  pc.enabled = p.bo("enabled", true); pc.adaptive = p.bo("adaptive", true);
+  pc.window = std::max(10, (int)p.n("window", 90)); pc.missRatio = (float)p.n("missRatio", 0.05); pc.stableWindows = std::max(1, (int)p.n("stableWindows", 5));
+  pc.stableMissRatio = (float)p.n("stableMissRatio", -1);
+  pc.backoffStep = std::max(0, (int)p.n("backoffStep", 0));
+  pc.maxStableWindows = std::max(pc.stableWindows, (int)p.n("maxStableWindows", 60));
+  pc.relockWindows = std::max(0, (int)p.n("relockWindows", 3));
+  pc.maxBoostWindows = std::max(pc.maxStableWindows, (int)p.n("maxBoostWindows", 60));
+  pc.boostGpu = p.bo("boostGpu", true);
+  pc.gpuGate = p.bo("gpuGate", false);
+  const Json& ds = p.at("dynamicScale");
+  if (!ds.isNull()) {
+    pc.dynamicScale.enabled = ds.bo("enabled", false);
+    pc.dynamicScale.downWindows = std::max(1, (int)ds.n("downWindows", 3));
+    pc.dynamicScale.upWindows = std::max(1, (int)ds.n("upWindows", 15));
+    pc.dynamicScale.backoffStep = std::max(0, (int)ds.n("backoffStep", 10));
+    pc.dynamicScale.maxUpWindows = std::max(pc.dynamicScale.upWindows, (int)ds.n("maxUpWindows", 45));
+    pc.dynamicScale.align = std::max(1, (int)ds.n("align", 16));
+    pc.dynamicScale.centered = ds.bo("centered", false);
+    pc.dynamicScale.forceScale = (float)ds.n("forceScale", 1.0);
+    pc.dynamicScale.gpuBudgetRatio = (float)ds.n("gpuBudgetRatio", 0.85);
+    pc.dynamicScale.gpuRecoverRatio = (float)ds.n("gpuRecoverRatio", 0.70);
+    const Json* steps = ds.get("steps");
+    if (steps && steps->type == Json::Array && !steps->arr.empty()) {
+      pc.dynamicScale.steps.clear();
+      for (const auto& el : steps->arr) if (el.type == Json::Number) pc.dynamicScale.steps.push_back((float)el.num);
+    }
+  }
+  pc.dynamicScale.sharpen = host::parseSharpenMode(ds.get("sharpen") ? ds.s("sharpen", "off") : x.at("layerSettings").s("sharpen", "off"));
+  // The scale and the GPU gate go by measured GPU time: asking for either asks for the metrics.
+  pc.metrics = p.bo("metrics", false) || pc.gpuGate || pc.dynamicScale.enabled;
+  char v[PROP_VALUE_MAX] = {};
+  if (__system_property_get("debug.webxr.scale", v) > 0 && v[0]) { float sc = (float)std::atof(v); if (sc >= 0.5f && sc <= 1.0f) { pc.dynamicScale.forceScale = sc; HOST_LOGI("perf: dynamicScale forceScale %.2f (debug.webxr.scale)", sc); } }
+  v[0] = 0; if (__system_property_get("debug.webxr.scalecenter", v) > 0 && (v[0] == '0' || v[0] == '1')) pc.dynamicScale.centered = v[0] == '1';
+  v[0] = 0; if (__system_property_get("debug.webxr.sharpen", v) > 0 && v[0]) { pc.dynamicScale.sharpen = host::parseSharpenMode(v); HOST_LOGI("layerSettings: sharpen=%s (debug.webxr.sharpen)", host::sharpenModeName(pc.dynamicScale.sharpen)); }
+  v[0] = 0; if (__system_property_get("debug.webxr.perfmetrics", v) > 0 && (v[0] == '0' || v[0] == '1')) { pc.metrics = v[0] == '1'; HOST_LOGI("perf: metrics %s (debug.webxr.perfmetrics)", pc.metrics ? "on" : "off"); }
+  return pc;
+}
 
 Host::Host(android_app* app) : app_(app) { xrWin_.setEnabled(host::quest::active()); }
 Host::~Host() {
@@ -93,18 +140,14 @@ bool Host::startXrInstance() {
   if (xrInstance_) return true;
   xr_.setRenderModels(config_.at("xr").bo("renderModels", false));
   xr_.setSharedSpaces(config_.at("xr").bo("sharedSpaces", false));
+  xr_.setPerfConfig(readPerfConfig(config_.at("xr")));  // before the instance: it says which extensions to ask for
   // host.json xr.layers (debug.webxr.layers 0|1 over it): WebXR Layers' quad, cylinder and equirect layers.
   { bool layers = config_.at("xr").bo("layers", false);
     char v[PROP_VALUE_MAX] = {}; if (__system_property_get("debug.webxr.layers", v) > 0 && (v[0] == '0' || v[0] == '1')) layers = v[0] == '1';
     xr_.setAuxLayers(layers); }
   if (!xr_.createInstance(app_)) return false;
   xr_.setClockOrigin(loop_.now());
-  { const Json& x = config_.at("xr"); const Json& p = x.at("perf"); PerfConfig pc;
-    std::string lvl = p.s("start", "sustained_high");
-    pc.startLevel = lvl == "boost" ? XR_PERF_SETTINGS_LEVEL_BOOST_EXT : lvl == "sustained_low" ? XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT : lvl == "power_savings" ? XR_PERF_SETTINGS_LEVEL_POWER_SAVINGS_EXT : XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT;
-    pc.enabled = p.bo("enabled", true); pc.adaptive = p.bo("adaptive", true);
-    pc.window = std::max(10, (int)p.n("window", 90)); pc.missRatio = (float)p.n("missRatio", 0.05); pc.stableWindows = std::max(1, (int)p.n("stableWindows", 5));
-    xr_.setPerfConfig(pc);
+  { const Json& x = config_.at("xr");
     xr_.setFoveationDynamic(x.bo("foveationDynamic", false));
     invalidateAcquire_ = x.bo("invalidate", true);
     xr_.setPreferLocalFloor(x.s("baseSpace", "stage") == "local-floor"); }
@@ -445,7 +488,9 @@ void Host::onLowMemory() { if (jsUp_) engine_.isolate()->LowMemoryNotification()
 
 double Host::heapMB() { if (!jsUp_) return 0; v8::HeapStatistics hs; engine_.isolate()->GetHeapStatistics(&hs); return hs.used_heap_size() / 1048576.0; }
 
-void Host::captureShots(const XrFrameInfo* f) {
+// An XR eye is read as the page drew it: the rect of this frame's views (the dynamic scale; `rect`, or f's own), not
+// the whole image with the picture in a corner of it.
+void Host::captureShots(const XrFrameInfo* f, const int* rect) {
   if (shots_.empty()) return;
   std::vector<ShotReq> reqs; reqs.swap(shots_);
   for (auto& r : reqs) {
@@ -455,9 +500,11 @@ void Host::captureShots(const XrFrameInfo* f) {
     GLint prevRead = 0; glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevRead);  // the page's, which holds across frames
     GLuint fbo = 0; glGenFramebuffers(1, &fbo); glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
     if (f && f->colorTexture) {
-      w = f->arraySize > 1 ? f->width : f->width / 2; h = f->height;
+      const int eyeW = f->arraySize > 1 ? f->width : f->width / 2; w = eyeW; h = f->height;
+      const int* rc = rect ? rect : f->toldRect; int x0 = 0, y0 = 0;
+      if (rc[2] > 0 && rc[3] > 0 && rc[0] >= 0 && rc[1] >= 0 && rc[0] + rc[2] <= w && rc[1] + rc[3] <= h) { x0 = rc[0]; y0 = rc[1]; w = rc[2]; h = rc[3]; }
       if (f->arraySize > 1) glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, f->colorTexture, 0, r.eye); else glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, f->colorTexture, 0);
-      rgba.resize((size_t)w * h * 4); glReadPixels(f->arraySize > 1 ? 0 : r.eye * w, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+      rgba.resize((size_t)w * h * 4); glReadPixels((f->arraySize > 1 ? 0 : r.eye * eyeW) + x0, y0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
     } else if (window_ && egl_.windowWidth() > 0) { glBindFramebuffer(GL_READ_FRAMEBUFFER, 0); w = egl_.windowWidth(); h = egl_.windowHeight(); rgba.resize((size_t)w * h * 4); glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data()); }
     glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prevRead); glDeleteFramebuffers(1, &fbo);
     });
@@ -518,7 +565,7 @@ uint32_t Host::opXrEnd(const uint32_t* c) {  // [op, PipeEnd]
   Host* h = g_pipeHost;
   PipeEnd e; memcpy(&e, c + 1, sizeof e);
   if (g_glBegun) {
-    g_glFrame.displayTime = e.displayTime;
+    g_glFrame.displayTime = e.displayTime; memcpy(g_glFrame.toldRect, e.rect, sizeof e.rect);
     for (int i = 0; i < 2; ++i) { g_glFrame.viewPose[i] = e.pose[i]; g_glFrame.viewFov[i] = e.fov[i]; }
     submitKeepingPageFb([&] { h->xr_.endFrame(g_glFrame, g_glFrame.shouldRender); });
   }
@@ -548,10 +595,10 @@ void Host::xrTickPipelined() {
   glq::put(kOpXrBegin, f.shouldRender ? 1u : 0u);
   gc_.setInFrame(true);
   dispatchReset(f);
-  if (jsUp_) engine_.run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) { xrDispatchFrame(iso, ctx, f, xr_.baseIsFloor()); });
+  if (jsUp_) engine_.run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) { xrDispatchFrame(iso, ctx, f, xr_.baseIsFloor()); xrFrameToldRect(f); });
   const double t1 = loop_.now(); jsMs_ += t1 - t0;
-  if (f.shouldRender && !shots_.empty()) captureShots(&g_glFrame);  // a sync: reads the GL thread's frame once it has run
-  PipeEnd e{}; e.displayTime = f.displayTime; e.shouldRender = f.shouldRender;
+  if (f.shouldRender && !shots_.empty()) captureShots(&g_glFrame, f.toldRect);  // a sync: reads the GL thread's frame once it has run
+  PipeEnd e{}; e.displayTime = f.displayTime; e.shouldRender = f.shouldRender; memcpy(e.rect, f.toldRect, sizeof e.rect);
   for (int i = 0; i < 2; ++i) { e.pose[i] = f.viewPose[i]; e.fov[i] = f.viewFov[i]; }
   const uint32_t pos = glq::reserve(1 + kPipeEndWords); uint32_t* d = glq::data() + pos;
   d[0] = kOpXrEnd; memcpy(d + 1, &e, sizeof e); glq::commit(pos + 1 + kPipeEndWords);
@@ -609,7 +656,7 @@ void Host::xrTick() {
   if (mode_ == "native-clear") { if (f.shouldRender) clear_.drawXr(f); }
   else if (jsUp_) {
     dispatchReset(f);
-    engine_.run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) { xrDispatchFrame(iso, ctx, f, xr_.baseIsFloor()); });
+    engine_.run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) { xrDispatchFrame(iso, ctx, f, xr_.baseIsFloor()); xrFrameToldRect(f); });
   }
   const double t1 = loop_.now(); jsMs_ += t1 - t0;
   if (f.shouldRender) captureShots(&f);

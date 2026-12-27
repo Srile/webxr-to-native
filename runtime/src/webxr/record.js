@@ -3,7 +3,7 @@
 // side writes against these numbers. The host owns both arrays and rewrites
 // them in place; nothing here copies them.
 
-// Frame record: Float64Array(40).
+// Frame record: Float64Array(51).
 export const F = Object.freeze({
   TIME: 0,           // displayTime, loop-clock ms
   SHOULD_RENDER: 1,  // 0/1
@@ -18,7 +18,15 @@ export const F = Object.freeze({
   RATE: 37,
   BASE_KIND: 38,     // 1 = stage (floor level), 0 = local
   SCENE_GEN: 39,     // scene entity list generation (changes → refetch __native.xr.sceneEntities())
-  LENGTH: 40,
+  // The dynamic scale (host.json xr.perf.dynamicScale): a rect x, y, width, height inside each eye's image; width 0 =
+  // the whole eye. WANT is what the host offers for this frame. TOLD is the one slot group the runtime writes: the
+  // rect the page's viewports hold once its callbacks have run (index.js), which is the rect the host submits.
+  WANT_RECT: 40,     // 4 numbers
+  TOLD_RECT: 44,     // 4 numbers, zeroed by the host before each frame
+  APP_GPU_MS: 48,    // XR_META_performance_metrics app/gpu_frametime (< 0 when unavailable)
+  APP_CPU_MS: 49,    // XR_META_performance_metrics app/cpu_frametime (< 0 when unavailable)
+  GPU_UTIL: 50,      // XR_META_performance_metrics device/gpu_utilization (< 0 when unavailable)
+  LENGTH: 51,
 })
 
 // Scene pose record: Float32Array(128 × 8), one block per listed plane / mesh

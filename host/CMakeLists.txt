@@ -595,6 +595,9 @@ if(HOST_TESTS)
   add_executable(camera_test tests/camera_test.cpp camera/camera.cpp core/loop.cpp)
   target_include_directories(camera_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(camera_test Threads::Threads)
+  # xr.perf: the performance-level governor, its bounded BOOST hold and the dynamic scale's steps (header only).
+  add_executable(perf_governor_test tests/perf_governor_test.cpp)
+  target_include_directories(perf_governor_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   # video.elements: the Y'CbCr conversion and the WebM demuxer's video track; with a libvpx on this machine
   # (pkg-config), the player over the clips in tests/data too.
   add_executable(video_test tests/video_test.cpp audio/webm.cpp video/decode.cpp video/player.cpp)

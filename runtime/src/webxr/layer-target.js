@@ -12,7 +12,7 @@
 //   the context turns the conversion on write off while this framebuffer is bound (webgl/context.js).
 // - the host's depth texture (vision: it reads the page's depth into the compositor's) as the depth attachment.
 // - one view (the Vision Pro simulator): one viewport over the whole image.
-import { XRViewport } from 'iwer/lib/host.js'
+import { XRViewport, P_VIEWPORT } from 'iwer/lib/host.js'
 
 const GL_DEPTH_COMPONENT24 = 0x81A6
 const GL_DEPTH24_STENCIL8 = 0x88F0
@@ -39,6 +39,7 @@ export class HostLayerTarget {
     this.swap = swap
     const n = swap.viewCount > 0 ? swap.viewCount : 2
     const half = n > 1 ? (this.width / 2) | 0 : this.width
+    this.half = half
     this.viewports = [new XRViewport(0, 0, half, this.height), new XRViewport(half, 0, this.width - half, this.height)]
     if (srgb && swap.format === GL_SRGB8_ALPHA8) gl._setSrgbRawFramebuffer(this.framebuffer)
     this.depth = init.depth ?? true
@@ -54,6 +55,16 @@ export class HostLayerTarget {
     this.clearEach = !!clearFrame
     this.alpha = init.alpha ?? true
     this.clearBits = GL_COLOR_BUFFER_BIT | (this.depth ? GL_DEPTH_BUFFER_BIT : 0) | (this.stencil ? GL_STENCIL_BUFFER_BIT : 0)
+  }
+
+  // The dynamic scale (index.js): each eye's viewport becomes the rect x, y, w, h inside its half of the image, the
+  // same XRViewport objects getViewport hands out every frame; w 0 puts the whole halves back. The framebuffer, its
+  // size, the multisampled attachment and the per-frame clear stay as they are: the page draws into less of it, the
+  // tiles it does not touch resolve as cleared, and the host submits the same rect.
+  setViewRect(x, y, w, h) {
+    const l = this.viewports[0][P_VIEWPORT], r = this.viewports[1][P_VIEWPORT], half = this.half
+    if (w > 0 && h > 0) { l.x = x; l.y = y; l.width = w; l.height = h; r.x = half + x; r.y = y; r.width = w; r.height = h }
+    else { l.x = 0; l.y = 0; l.width = half; l.height = this.height; r.x = half; r.y = 0; r.width = this.width - half; r.height = this.height }
   }
 
   // Before the frame's callbacks: the colour attachment follows the acquired swapchain image (the bound framebuffer
