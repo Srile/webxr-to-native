@@ -448,6 +448,9 @@ uint32_t Host::opXrBegin(const uint32_t* c) {  // [op, shouldRender]
   if (g_glBegun) {
     h->xr_.acquire(g_glFrame);
     if (g_glFrame.colorTexture) { wgl::xrImageAcquired(g_glFrame.colorTexture); if (h->invalidateAcquire_) h->invalidateAcquired(g_glFrame); }
+    // No image for a frame the page was told to draw (the acquire failed or timed out): its framebuffers lose the
+    // last one, released long since, so this frame's draws land nowhere, as when the page is handed no image at all.
+    else if (g_glFrame.shouldRender) wgl::xrImageAcquired(0);
   }
   return 2;
 }
@@ -542,19 +545,16 @@ void Host::xrTick() {
   });
   if (!begun) return;
   double t0 = loop_.now(); waitMs_ += t0 - tw;
-  const bool dispatch = shouldDispatchXrFrame(f.shouldRender, xr_.swapchainWidth() > 0, f.colorTexture);
   gc_.setInFrame(true);  // pre-submit window: a GC pause from here to xrEndFrame's return delays the frame
-  if (dispatch) {
-    if (mode_ == "native-clear") { if (f.shouldRender) clear_.drawXr(f); }
-    else if (jsUp_) {
-      dispatchReset(f);
-      engine_.run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) { xrDispatchFrame(iso, ctx, f, xr_.baseIsFloor()); });
-    }
+  if (mode_ == "native-clear") { if (f.shouldRender) clear_.drawXr(f); }
+  else if (jsUp_) {
+    dispatchReset(f);
+    engine_.run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) { xrDispatchFrame(iso, ctx, f, xr_.baseIsFloor()); });
   }
   const double t1 = loop_.now(); jsMs_ += t1 - t0;
-  if (dispatch && f.shouldRender) captureShots(&f);
+  if (f.shouldRender) captureShots(&f);
   // With the GL thread on, this waits for the frame's commands to run, then submits (end = the GL tail).
-  glq::sync("endFrame", [&] { if (jsUp_) submitKeepingPageFb([&] { xr_.endFrame(f, dispatch && f.shouldRender); }); else xr_.endFrame(f, dispatch && f.shouldRender); });
+  glq::sync("endFrame", [&] { if (jsUp_) submitKeepingPageFb([&] { xr_.endFrame(f, f.shouldRender); }); else xr_.endFrame(f, f.shouldRender); });
   const double t2 = loop_.now();
   gc_.setInFrame(false);
   if (jsUp_) gc_.afterSubmit();  // the next frame starts with an emptied young generation when it was filling up

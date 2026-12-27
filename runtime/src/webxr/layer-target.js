@@ -59,7 +59,6 @@ export class HostLayerTarget {
   // Before the frame's callbacks: the colour attachment follows the acquired swapchain image (the bound framebuffer
   // is put back so three's binding cache stays truthful), then the clear, when asked for.
   beginFrame(name) {
-    if (!name) return
     if (name !== this.boundName) this.attach(name)
     if (this.clearEach) this.clear()
   }

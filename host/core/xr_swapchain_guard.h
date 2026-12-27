@@ -1,5 +1,5 @@
 #pragma once
-// OpenXR swapchain timeout, state-machine, and frame-dispatch safety helpers.
+// OpenXR swapchain timeout, state-machine, and end-frame safety helpers.
 //
 // 1. Bounded xrWaitSwapchainImage timeout (kSwapchainWaitNs = 2 s instead of XR_INFINITE_DURATION):
 //    OpenXR defines XR_TIMEOUT_EXPIRED = 1 (> 0), so XR_SUCCEEDED(XR_TIMEOUT_EXPIRED) is TRUE.
@@ -20,14 +20,12 @@
 //    XR_NULL_HANDLE or an unacquired new swapchain. Projection submission also requires >= 2 located
 //    views so zero-quaternion poses are never submitted.
 //
+// A frame without an image (colorTexture == 0) is still handed to the page, as it always was: the page keeps
+// running, the runtime takes the last image off the page's framebuffers for that frame (runtime/src/webxr), and
+// endFrame submits no layer.
+//
 // This header takes no OpenXR types so its test builds without a runtime; xr/openxr_device.cpp and the test
 // assert the two result codes it spells out against <openxr/openxr.h>.
-//
-// 4. Unacquired-frame dispatch guard (shouldDispatchXrFrame):
-//    When shouldRender is true and a projection swapchain exists, yet acquire() failed or timed out
-//    (colorTexture == 0), skip JS/GL rendering for that frame and still close xrBeginFrame with a
-//    0-layer xrEndFrame so the engine does not draw into the previous frame's already-released
-//    compositor-owned swapchain image.
 #include <cstddef>
 #include <cstdint>
 
@@ -97,12 +95,6 @@ inline SwapchainAcquireStatus swapchainAcquireAndWait(SwapchainWaitState& st, si
   }
   st.pending = false;
   return SwapchainAcquireStatus::kWaitError;
-}
-
-// Never dispatch JS/GL rendering into an XR projection frame when a projection swapchain exists and
-// shouldRender is true, yet acquire() failed or timed out (colorTexture == 0).
-inline bool shouldDispatchXrFrame(bool shouldRender, bool hasSwapchain, uint32_t colorTexture) {
-  return !(shouldRender && hasSwapchain && colorTexture == 0);
 }
 
 }  // namespace host

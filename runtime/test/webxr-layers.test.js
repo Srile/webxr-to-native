@@ -368,55 +368,43 @@ test('projection layer: each visible frame re-points the opaque colorTexture, th
   }
 })
 
-test('XRWebGLLayer does not attach texture 0 or clear when colorTexture is 0 (swapchain timeout)', async () => {
-  const h = harness({ clearFrame: true })
+// A visible frame without an image (frame[COLOR_TEX] 0: the runtime said not to render, or the swapchain image's
+// acquire failed or its wait timed out). The last image was released with its frame, so it comes off the page's
+// framebuffers: what the page draws in such a frame lands nowhere. The next frame's image goes back on.
+test('XRWebGLLayer: a frame without an image takes the last one off the layer framebuffer, the next image goes back on', async () => {
+  const h = harness({ clearFrame: false })
   const gl = fakeGL()
-  gl._n = { clearFrame: (...a) => gl.calls.push(['clearFrame', ...a]) }
   const s = await h.session()
-  const layer = new h.g.XRWebGLLayer(s, gl)
-  s.updateRenderState({ baseLayer: layer })
-  h.frame[F.COLOR_TEX] = 41
-  h.tick()
-  const beforeAttach = gl.calls.filter((c) => c[0] === 'framebufferTexture2D')
-  assert.equal(beforeAttach.length, 1)
-  assert.equal(beforeAttach[0][2].__name, 41)
-  gl.calls.length = 0
-  // Simulated swapchain wait timeout: colorTexture === 0 while shouldRender === 1.
-  h.frame[F.COLOR_TEX] = 0
-  h.tick()
-  const zeroAttach = gl.calls.filter((c) => c[0] === 'framebufferTexture2D')
-  const zeroClear = gl.calls.filter((c) => c[0] === 'clear' || c[0] === 'clearFrame')
-  assert.equal(zeroAttach.length, 0, 'must not attach texture 0 (detaching color attachment)')
-  assert.equal(zeroClear.length, 0, 'must not clear an unacquired swapchain FBO')
+  s.updateRenderState({ baseLayer: new h.g.XRWebGLLayer(s, gl) })
+  const attached = []
+  for (const name of [41, 0, 0, 42]) {
+    gl.calls.length = 0
+    h.frame[F.COLOR_TEX] = name; h.tick()
+    attached.push(gl.calls.filter((c) => c[0] === 'framebufferTexture2D' && c[1] === gl.COLOR_ATTACHMENT0).map((c) => c[2].__name))
+  }
+  assert.deepEqual(attached, [[41], [0], [], [42]], 'detached once (texture 0), left so while no image comes, attached again')
 })
 
-test('projection layer skips _reattachOpaque and _clearOpaque and updates _setXrOpaqueAcquired when colorTexture is 0', async () => {
-  const h = harness({ clearFrame: true })
+test('projection layer: a frame without an image re-points the opaque colorTexture at nothing, the next image goes back on', async () => {
+  const h = harness()
   const order = []
-  const acq = []
-  const ctx = {
-    _reattachOpaque: (t) => order.push(['reattach', t._name]),
-    _clearOpaque: (t, alpha) => order.push(['clear', t._name, alpha]),
-  }
+  const ctx = { _reattachOpaque: (t) => order.push(['reattach', t._name]), _clearOpaque: (t, alpha) => order.push(['clear', t._name, alpha]) }
   h.g.__hostOpaqueTexture = (nameOf) => ({ _opaque: true, _ctx: ctx, get _name() { return nameOf() } })
-  h.g.__hostGL = () => ({
-    __hostXrFrameStart() {},
-    _setXrOpaqueAcquired(v) { acq.push(!!v) },
-  })
   const s = await h.session()
   const binding = new h.g.XRWebGLBinding(s, fakeGL())
   const layer = binding.createProjectionLayer({ textureType: 'texture-array' })
   s.updateRenderState({ layers: [layer] })
   const floor = await s.requestReferenceSpace('local-floor')
-  const cb = (t, f) => { binding.getViewSubImage(layer, f.getViewerPose(floor).views[0]); s.requestAnimationFrame(cb) }
+  let pages = 0
+  const cb = (t, f) => { binding.getViewSubImage(layer, f.getViewerPose(floor).views[0]); pages++; s.requestAnimationFrame(cb) }
   s.requestAnimationFrame(cb)
   h.frame[F.COLOR_TEX] = 41; h.tick()
-  order.length = 0
+  order.length = 0; pages = 0
   h.frame[F.COLOR_TEX] = 0; h.tick()
-  assert.deepEqual(order, [], 'colorTexture === 0 must skip _reattachOpaque and _clearOpaque')
+  assert.equal(order[0][0], 'reattach'); assert.equal(order[0][1], 0, 'the context re-issues the attachments with texture 0 (webgl.test.js)')
+  assert.equal(pages, 1, 'the page still gets its frame: it keeps running with nothing shown')
+  order.length = 0
   h.frame[F.COLOR_TEX] = 42; h.tick()
   assert.deepEqual(order, [['reattach', 42], ['clear', 42, 0]])
-  assert.deepEqual(acq, [true, false, true])
   await s.end()
-  assert.equal(acq[acq.length - 1], true, 'ending session resets _setXrOpaqueAcquired(true)')
 })

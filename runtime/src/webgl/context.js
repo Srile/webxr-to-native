@@ -320,31 +320,10 @@ export class WebGL2RenderingContext {
   __hostXrFrameStart() {}
   _noteAttach(texture, rec) {
     if (!texture || !texture._opaque || this._reattaching) return
-    this._xrTex = texture
     rec.fbo = this._boundFb(rec.target)
     const list = texture._attachments
     for (let i = 0; i < list.length; i++) if (list[i].fbo === rec.fbo && list[i].attachment === rec.attachment) { list[i] = rec; return }
     list.push(rec)
-  }
-  _isXrOpaqueDrawFb() {
-    const x = this._xrTex
-    if (!x || !x._attachments || !x._attachments.length) return false
-    const fbo = this._boundFb(GL.DRAW_FRAMEBUFFER)
-    if (!fbo) return false
-    const list = x._attachments
-    for (let i = 0; i < list.length; i++) if (list[i].fbo === fbo) return true
-    return false
-  }
-  // Called per XR frame by webxr/index.js: false when no projection swapchain image is acquired
-  // (e.g. swapchain timeout or hidden/closing frame, colorTexture == 0) so gl.clear never clears
-  // an unacquired/released compositor-owned swapchain FBO.
-  _setXrOpaqueAcquired(acquired) {
-    this._xrOpaqueAcquired = !!acquired
-  }
-  clear(mask) {
-    this._ensureCurrent()
-    if (this._xrOpaqueAcquired === false && this._isXrOpaqueDrawFb()) return
-    N.clear(mask >>> 0)
   }
   _reattachOpaque(tex) {
     const name = tex._name

@@ -1,4 +1,4 @@
-// Unit tests for OpenXR swapchain timeout, state-machine, and endFrame/dispatch safety guards
+// Unit tests for OpenXR swapchain timeout, state-machine, and endFrame safety guards
 // (host/core/xr_swapchain_guard.h).
 #include "core/xr_swapchain_guard.h"
 #include <openxr/openxr.h>
@@ -20,7 +20,7 @@ int main() {
     assert(!host::swapchainWaitReady((int)XR_ERROR_CALL_ORDER_INVALID));
   }
 
-  // 2. End-frame swapchain null, serial, view-count, and frame-dispatch guards.
+  // 2. End-frame swapchain null, serial and view-count guards.
   {
     assert(host::canReleaseEndFrameSwapchain(42u, true));
     assert(!host::canReleaseEndFrameSwapchain(42u, false));
@@ -38,12 +38,6 @@ int main() {
     assert(!host::canSubmitEndFrameProjection(true, 1u));
     assert(!host::canSubmitEndFrameProjection(true, 0u));
     assert(!host::canSubmitEndFrameProjection(false, 2u));
-
-    // Frame dispatch guard: skip draw when shouldRender + swapchain + colorTexture == 0.
-    assert(host::shouldDispatchXrFrame(true, true, 42u));
-    assert(!host::shouldDispatchXrFrame(true, true, 0u));
-    assert(host::shouldDispatchXrFrame(false, true, 0u));
-    assert(host::shouldDispatchXrFrame(true, false, 0u));
   }
 
   // 3. OpenXR 1.0/1.1 swapchain wait state machine: on XR_TIMEOUT_EXPIRED (+1), NEVER call
