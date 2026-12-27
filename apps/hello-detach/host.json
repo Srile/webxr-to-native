@@ -1,0 +1,7 @@
+{
+  "app": { "name": "hello-detach", "package": "gg.dmnshd.webxrhost.hellodetach" },
+  "mode": "js",
+  "web": { "origin": "https://app.local", "query": "" },
+  "xr": { "autoEnter": false, "foveation": 1 },
+  "debug": { "inspector": true, "port": 9247 }
+}
