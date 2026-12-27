@@ -37,6 +37,7 @@ const VERSION_STRING = 'WebGL 2.0 (webxr-host)'
 const GLSL_VERSION_STRING = 'WebGL GLSL ES 3.00 (webxr-host)'
 const UNMASKED_VENDOR_WEBGL = 0x9245, UNMASKED_RENDERER_WEBGL = 0x9246
 const COMPLETION_STATUS_KHR = 0x91B1
+const XR_DEPTH_STENCIL_ATTACHMENTS = [GL.DEPTH_ATTACHMENT, GL.STENCIL_ATTACHMENT]
 const TEXTURE_MAX_ANISOTROPY_EXT = 0x84FE
 const MAX_VIEWS_OVR = 0x9631
 const DRAW_ID_PENDING = -3   // program._drawIdLoc: the gl_DrawID uniform's location, not read from the record yet
@@ -388,6 +389,43 @@ export class WebGL2RenderingContext {
     }
     if (onThread) { N.glqRestoreFb(); FB[0] = fb0; FB[1] = fb1; fbCacheSet(cd, cr) } else { this.bindFramebuffer(GL.DRAW_FRAMEBUFFER, prevDraw); this.bindFramebuffer(GL.READ_FRAMEBUFFER, prevRead) }
     this._reattaching = false
+  }
+  // End-of-frame TBDR hint for XR projection layer FBOs (multiview/single-sample): discard depth+stencil attachments
+  // before xrEndFrame so Adreno skips GMEM-to-DRAM depth/stencil writes (colour is preserved; swapchain is never detached).
+  // Only for a game that asks (host.json xr.invalidateLayerDepth, webxr/index.js): a page that keeps depth from one
+  // frame to the next (xr.clearFrame false), or samples the depth texture it attached there, would lose it.
+  _invalidateOpaqueDepth(tex) {
+    if (!tex || !tex._attachments || !tex._attachments.length) return
+    if (typeof N.invalidateFramebuffer !== 'function') return
+    const list = tex._attachments
+    const onThread = typeof N.glqSaveFb === 'function'
+    const fb0 = FB[0], fb1 = FB[1]
+    if (onThread && list.length === 1 && list[0].fbo && fb0 === list[0].fbo) {
+      N.invalidateFramebuffer(GL.DRAW_FRAMEBUFFER, XR_DEPTH_STENCIL_ATTACHMENTS)
+      return
+    }
+    let prevDraw = null, prevRead = null, saved = false
+    const cached = fbCacheGet(FB_SAVED)
+    const cd = cached[0], cr = cached[1]
+    const seen = this._invSeen || (this._invSeen = new Set())
+    seen.clear()
+    for (let i = 0; i < list.length; i++) {
+      const fbo = list[i].fbo
+      if (!fbo || seen.has(fbo) || !this._objs.framebuffer.has(fbo)) continue
+      seen.add(fbo)
+      if (!saved) {
+        if (onThread) N.glqSaveFb()
+        else { prevDraw = this.getParameter(GL.DRAW_FRAMEBUFFER_BINDING); prevRead = this.getParameter(GL.READ_FRAMEBUFFER_BINDING) }
+        saved = true
+      }
+      if (onThread) { if (fb0 !== fbo || seen.size > 1) N.bindFramebuffer(GL.DRAW_FRAMEBUFFER, fbo) }
+      else this.bindFramebuffer(GL.DRAW_FRAMEBUFFER, this._lookup('framebuffer', fbo))
+      N.invalidateFramebuffer(GL.DRAW_FRAMEBUFFER, XR_DEPTH_STENCIL_ATTACHMENTS)
+    }
+    if (saved) {
+      if (onThread) { N.glqRestoreFb(); FB[0] = fb0; FB[1] = fb1; fbCacheSet(cd, cr) }
+      else { this.bindFramebuffer(GL.DRAW_FRAMEBUFFER, prevDraw); this.bindFramebuffer(GL.READ_FRAMEBUFFER, prevRead) }
+    }
   }
   // The start of each XR frame (webxr/index.js, host.json xr.clearFrame, on by default): every framebuffer the page put
   // the opaque texture on, cleared as a browser clears a projection layer's colorTexture (and the depth beside it)

@@ -84,7 +84,7 @@ class Host {
   HostServices svc_;
   Bridge bridge_;
   struct ShotReq { int eye; std::function<void(const std::string&)> reply; }; std::vector<ShotReq> shots_;
-  void captureShots(const XrFrameInfo* f);
+  void captureShots(const XrFrameInfo* f, const int* rect = nullptr);
   double heapMB();
   bool pipeline_ = false;  // gl.pipeline: XR frames recorded one ahead of the GL thread (xrTickPipelined)
   void xrTickPipelined();

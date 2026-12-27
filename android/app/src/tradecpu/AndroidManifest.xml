@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Quest 3/3S CPU/GPU level trading: merged into the Quest manifest only for a game whose host.json sets
+     xr.tradeCpuForGpu (android/app/build.gradle, Gradle property host.tradeCpuForGpu): -1 trades a GPU level for a CPU
+     level (a CPU-bound app), 1 a CPU level for a GPU level (a GPU-bound app), 0 says balanced. A game that does not
+     set it has no such entry, and the system's own default. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <meta-data android:name="com.oculus.trade_cpu_for_gpu_amount" android:value="${tradeCpuForGpu}"/>
+    </application>
+</manifest>

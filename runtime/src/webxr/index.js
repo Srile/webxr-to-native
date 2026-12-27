@@ -64,6 +64,17 @@ export function install(g) {
   // --- the session's host-side state ------------------------------------------------------------------------
   let active = null            // the running XRSession
   let swap = null              // its native begin() answer: width, height, arraySize, format, depthTexture, viewCount, …
+  // The dynamic scale (host.json xr.perf.dynamicScale; host/xr/perf_governor.h). Each frame the host offers a rect
+  // inside each eye's image (F.WANT_RECT; all zero, the whole eye, unless a game asked for scaling). A page learns
+  // its viewports from XRWebGLLayer.getViewport and XRWebGLBinding.getViewSubImage, so an offered rect reaches the
+  // viewports when the page next asks for one, never behind its back, and both eyes at once. The rect the viewports
+  // hold when the frame's callbacks are done goes back to the host (F.TOLD_RECT), which submits exactly that: a
+  // page that keeps the viewports of an earlier frame keeps their rect, and is shown right.
+  let glTargets = []           // the session's XRWebGLLayer targets (layer-target.js)
+  let projLayers = []          // the session's XRProjectionLayers
+  const wantRect = [0, 0, 0, 0], toldRect = [0, 0, 0, 0]   // x, y, width, height in an eye; width 0 = the whole eye
+  let scalePending = false     // wantRect differs from toldRect: applied by the page's next viewport read
+  let hostPerf = null          // globalThis.__hostXrPerf, made once the host sends metrics or a scale
   let opaque = undefined       // the projection layers' colorTexture: one object per session
   let frameRec = null          // native's frame record (one array, rewritten in place)
   let frameId = 0
@@ -205,7 +216,11 @@ export function install(g) {
       try { super(session, gl, { ...init, depth: false, stencil: false }) } finally { webglLayerSrgb = false }
       const st = this[P_WEBGL_LAYER]
       if (st.host && swap) st.host = new HostLayerTarget(gl, st.host.framebuffer, swap, init, srgb, config().invalidate !== false, wrapTexture, config().clearFrame !== false)
-
+      if (st.host && typeof st.host.setViewRect === 'function') { glTargets.push(st.host); if (toldRect[2] > 0) st.host.setViewRect(toldRect[0], toldRect[1], toldRect[2], toldRect[3]) }
+    }
+    getViewport(view) {
+      if (scalePending) applyScale()
+      return super.getViewport(view)
     }
   }
 
@@ -228,7 +243,13 @@ export function install(g) {
           Object.defineProperty(layer, 'ignoreDepthValues', { configurable: true, get() { return false } })
         }
       }
+      projLayers.push(layer)
+      if (toldRect[2] > 0) setProjRect(layer)
       return layer
+    }
+    getViewSubImage(layer, view) {
+      if (scalePending) applyScale()
+      return super.getViewSubImage(layer, view)
     }
     // IWER's quad and cylinder layers, cleared on access by native instead of through the page's context (layers.js).
     // Without host.json xr.layers they throw NotSupportedError, as IWER has it for a host that presents none.
@@ -354,7 +375,12 @@ export function install(g) {
     const st = nativeState()
     if (st && !st.visible) device.dispatchHostEvent({ type: 'visibilitychange', visible: false, focused: false })
     session.addEventListener('end', () => {
-      if (active === session) active = null
+      if (active === session) {
+        active = null
+        glTargets = []; projLayers = []; scalePending = false
+        for (let i = 0; i < 4; i++) { wantRect[i] = 0; toldRect[i] = 0 }
+        if (hostPerf !== null) { hostPerf.available = false; hostPerf.appGpuTimeMs = -1; hostPerf.appCpuTimeMs = -1; hostPerf.gpuUtilPct = -1; hostPerf.scale = 1; hostPerf.renderW = 0; hostPerf.renderH = 0 }
+      }
       swap = null
       if (opaque !== undefined && opaque._ctx && opaque._ctx._xrTex === opaque) opaque._ctx._xrTex = null  // and its attachment records
       opaque = undefined
@@ -369,6 +395,60 @@ export function install(g) {
       }
     }, { once: true })
     return session
+  }
+
+  // --- the dynamic scale ----------------------------------------------------------------------------------------
+  const eyeWidth = () => swap.arraySize > 1 ? swap.width : (swap.width / 2) | 0
+  // A projection layer's sub-image viewports at toldRect (the same XRViewport objects every frame).
+  function setProjRect(layer) {
+    const p = layer && layer[P_PROJECTION_LAYER]
+    if (!p || !p.subImages || !swap || swap.viewCount === 1) return
+    const eyeW = eyeWidth(), full = !(toldRect[2] > 0)
+    const sbs = p.textureType !== 'texture-array'
+    for (let i = 0; i < p.subImages.length; i++) {
+      const vp = p.subImages[i] && p.subImages[i].viewport && p.subImages[i].viewport[P_VIEWPORT]
+      if (!vp) continue
+      vp.x = (sbs && i === 1 ? eyeW : 0) + (full ? 0 : toldRect[0])
+      vp.y = full ? 0 : toldRect[1]
+      vp.width = full ? eyeW : toldRect[2]
+      vp.height = full ? swap.height : toldRect[3]
+    }
+  }
+  // This frame's offer, checked against the eye: anything that does not fit inside it is the whole eye.
+  function noteWant(f) {
+    let x = f[F.WANT_RECT] | 0, y = f[F.WANT_RECT + 1] | 0, w = f[F.WANT_RECT + 2] | 0, h = f[F.WANT_RECT + 3] | 0
+    const eyeW = eyeWidth()
+    if (!(w > 0 && h > 0 && x >= 0 && y >= 0 && x + w <= eyeW && y + h <= swap.height) || (w === eyeW && h === swap.height) || swap.viewCount === 1) x = y = w = h = 0
+    wantRect[0] = x; wantRect[1] = y; wantRect[2] = w; wantRect[3] = h
+    scalePending = x !== toldRect[0] || y !== toldRect[1] || w !== toldRect[2] || h !== toldRect[3]
+  }
+  // The page asks for a viewport: from here on it draws this frame's views into the offered rect.
+  function applyScale() {
+    scalePending = false
+    for (let i = 0; i < 4; i++) toldRect[i] = wantRect[i]
+    for (let i = 0; i < glTargets.length; i++) glTargets[i].setViewRect(toldRect[0], toldRect[1], toldRect[2], toldRect[3])
+    for (let i = 0; i < projLayers.length; i++) setProjRect(projLayers[i])
+    if (hostPerf !== null) perfScale()
+  }
+  function perfScale() {
+    const eyeW = swap ? eyeWidth() : 0, scaled = toldRect[2] > 0
+    hostPerf.renderW = scaled ? toldRect[2] : eyeW
+    hostPerf.renderH = scaled ? toldRect[3] : swap ? swap.height : 0
+    hostPerf.scale = scaled && eyeW > 0 ? Math.round((toldRect[2] * 1000) / eyeW) / 1000 : 1
+  }
+  // globalThis.__hostXrPerf: one object, rewritten in place each frame, there once the host reads the runtime's
+  // metrics (host.json xr.perf.metrics) or offers a scale. scale / renderW / renderH are the viewports the page holds.
+  function notePerf(f) {
+    const gpuMs = f[F.APP_GPU_MS], cpuMs = f[F.APP_CPU_MS]
+    if (hostPerf === null) {
+      if (!(gpuMs >= 0 || cpuMs >= 0 || wantRect[2] > 0)) return
+      hostPerf = (g.__hostXrPerf && typeof g.__hostXrPerf === 'object') ? g.__hostXrPerf : (g.__hostXrPerf = { available: false, appGpuTimeMs: -1, appCpuTimeMs: -1, gpuUtilPct: -1, scale: 1, renderW: 0, renderH: 0 })
+    }
+    hostPerf.appGpuTimeMs = gpuMs
+    hostPerf.appCpuTimeMs = cpuMs
+    hostPerf.gpuUtilPct = f[F.GPU_UTIL]
+    hostPerf.available = gpuMs >= 0 || cpuMs >= 0
+    perfScale()
   }
 
   // --- native → IWER ----------------------------------------------------------------------------------------
@@ -398,6 +478,10 @@ export function install(g) {
     const gl = typeof g.__hostGL === 'function' ? g.__hostGL() : null
     if (gl && gl.__hostXrFrameStart) gl.__hostXrFrameStart()
     if (session.visibilityState !== 'hidden') {
+      if (swap && f.length >= F.LENGTH) {
+        if (f[F.WANT_RECT + 2] > 0 || toldRect[2] > 0 || scalePending) noteWant(f)
+        notePerf(f)
+      }
       // the projection layers' colorTexture now names this frame's image wherever the page attached it
       if (opaque !== undefined && opaque._ctx) {
         try { opaque._ctx._reattachOpaque(opaque) } catch (e) { log(3, 'opaque texture reattach: ' + (e && e.stack || e)) }
@@ -406,6 +490,14 @@ export function install(g) {
       }
     }
     device.runHostFrame(hostFrame)
+    // what the page drew this frame's views into, for the host's submit (the record's slots are zero: the whole eye)
+    if (toldRect[2] > 0 && f.length >= F.LENGTH) { f[F.TOLD_RECT] = toldRect[0]; f[F.TOLD_RECT + 1] = toldRect[1]; f[F.TOLD_RECT + 2] = toldRect[2]; f[F.TOLD_RECT + 3] = toldRect[3] }
+    // Discard projection-layer depth/stencil attachments before xrEndFrame so Adreno skips GMEM->DRAM tile stores
+    // (colour stays intact). For a game that asks: host.json xr.invalidateLayerDepth, with xr.invalidate not false;
+    // never when the host reads depth (the Vision Pro).
+    if (hostFrame.shouldRender && hostFrame.colorTexture && opaque !== undefined && opaque._ctx && typeof opaque._ctx._invalidateOpaqueDepth === 'function' && config().invalidateLayerDepth === true && config().invalidate !== false && !(swap && swap.depthTexture > 0)) {
+      try { opaque._ctx._invalidateOpaqueDepth(opaque) } catch (e) { log(3, 'opaque depth invalidate: ' + (e && e.stack || e)) }
+    }
     if (active === session) layers.frameDone(session)
     const rs = session.renderState
     if ((rs.depthNear !== depthNear || rs.depthFar !== depthFar) && nx && typeof nx.setDepthRange === 'function') {

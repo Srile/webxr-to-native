@@ -878,3 +878,24 @@ test('an sRGB XRWebGLLayer framebuffer: GL_FRAMEBUFFER_SRGB_EXT off while it is 
   ctx._srgbSync(other._name)  // a context switch restored another draw binding
   assert.deepEqual(srgb(), ['disable', 'enable', 'disable', 'enable'])
 })
+
+test('_invalidateOpaqueDepth invalidates depth+stencil on the XR eye FBO without touching colour or leaking binding', () => {
+  const { g, gl, ctx } = host()
+  let bound = 0
+  const realBind = gl.bindFramebuffer
+  gl.bindFramebuffer = function (t, name) { bound = name; return realBind.apply(this, arguments) }
+  gl.getParameter = (p) => (p === GL.DRAW_FRAMEBUFFER_BINDING || p === GL.READ_FRAMEBUFFER_BINDING ? bound : 0)
+  const tex = g.__hostOpaqueTexture(() => 7)
+  const eyeFbo = ctx.createFramebuffer()
+  const otherFbo = ctx.createFramebuffer()
+  ctx.bindFramebuffer(ctx.FRAMEBUFFER, eyeFbo)
+  ctx.framebufferTexture2D(ctx.FRAMEBUFFER, ctx.COLOR_ATTACHMENT0, ctx.TEXTURE_2D, tex, 0)
+  ctx.bindFramebuffer(ctx.FRAMEBUFFER, otherFbo)
+  gl.calls.length = 0
+  ctx._invalidateOpaqueDepth(tex)
+  const inv = gl.calls.filter((c) => c[0] === 'invalidateFramebuffer')
+  assert.equal(inv.length, 1, 'invalidates eye FBO once')
+  assert.equal(inv[0][1], GL.DRAW_FRAMEBUFFER)
+  assert.deepEqual(inv[0][2], [GL.DEPTH_ATTACHMENT, GL.STENCIL_ATTACHMENT], 'invalidates depth+stencil only, never colour')
+  assert.equal(bound, otherFbo._name, 'restores previous FBO binding')
+})

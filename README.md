@@ -440,6 +440,7 @@ leaves one off carries none of its native code or permissions, and its page does
 | `xr.foveation` | the page's | fixed foveation 0..1, overriding what the page sets |
 | `xr.foveationDynamic` | `false` | let the runtime lower foveation when the GPU has headroom |
 | `xr.invalidate` | `true` | discard depth after each frame (saves bandwidth on tilers) |
+| `xr.invalidateLayerDepth` | `false` | with `xr.invalidate`: also discard, after each frame, the depth and stencil of every framebuffer a projection layer's `colorTexture` is attached to (a tiler then skips storing them). Not for a page that keeps depth from one frame to the next (`xr.clearFrame: false`) or samples the depth texture it attached there |
 | `xr.baseSpace` | `stage` | `local-floor`: the base space is `XR_EXT_local_floor` where the runtime has it |
 | `xr.controllerProfiles` | Touch's | the WebXR input profiles the page sees for the controllers, most specific first |
 | `xr.sharedSpaces` | `false` | the `shared` feature and reference space: asks the runtime for colocation discovery and anchor sharing, and adds their two permissions to the manifest ([Shared spaces](#shared-spaces)) |
@@ -447,7 +448,15 @@ leaves one off carries none of its native code or permissions, and its page does
 | `xr.layers` | `false` | WebXR Layers' quad, cylinder and equirect layers as OpenXR compositor layers (cylinder and equirect where the runtime lists `XR_KHR_composition_layer_cylinder` / `_equirect2`). Off: `createQuadLayer` and `createCylinderLayer` throw `NotSupportedError` (three.js then draws its layers into the eye buffer) and there is no `createEquirectLayer`. `adb shell setprop debug.webxr.layers 1` (or `0`) overrides it |
 | `xr.srgbSwapchain` | `false` | an sRGB swapchain with alpha, drawn through RGBA8 texture views (runtimes with no RGBA8 swapchain and GL without `EXT_sRGB_write_control`) |
 | `xr.clearFrame` | `true` | clear the page's layer before each frame, as a browser does (one queued GL op per framebuffer): an `XRWebGLLayer`, and every framebuffer a projection layer's `colorTexture` is attached to (its depth too). three.js with depth sensing and Wonderland count on it. `false` opts out |
-| `xr.perf` | | CPU/GPU performance levels (`XR_EXT_performance_settings`): `{ enabled, start, adaptive, … }` |
+| `xr.perf` | | CPU/GPU performance levels (`XR_EXT_performance_settings`): `{ enabled, start, adaptive, window, missRatio, stableWindows }`. Both start at `start` (`sustained_high`); a window (90 frames) with `missRatio` (0.05) of its frames missed raises them to BOOST, and `stableWindows` (5) windows under that ratio in a row bring them back. The keys below are all off unless set |
+| `xr.perf.stableMissRatio`, `backoffStep`, `maxStableWindows`, `relockWindows` | unset, `0`, `60`, `3` | a steadier BOOST: a boosted window counts as stable only with at most `stableMissRatio` of its frames missed (`0.012`: one in 90), and a BOOST that returns within `relockWindows` windows of the last one ending asks for `backoffStep` more stable windows each time, up to `maxStableWindows` |
+| `xr.perf.maxBoostWindows` | `60` | the bound on all of it: BOOST is given up this many windows after the last bad one (about a minute), whatever still holds it. A game that then misses frames again is boosted again |
+| `xr.perf.boostGpu` | `true` | `false`: BOOST raises the CPU level only |
+| `xr.perf.metrics` | `false` | read the app's GPU and CPU frame time and the GPU utilisation from the runtime each frame (`XR_META_performance_metrics`, three queries a frame): in the periodic log line, and for the page in `globalThis.__hostXrPerf` (`{ available, appGpuTimeMs, appCpuTimeMs, gpuUtilPct, scale, renderW, renderH }`, one object rewritten in place). `adb shell setprop debug.webxr.perfmetrics 0\|1` overrides it for a launch |
+| `xr.perf.gpuGate` | `false` | with the metrics: a boosted window whose GPU time is over `dynamicScale.gpuBudgetRatio` of the frame does not count as stable either |
+| `xr.perf.dynamicScale` | off | `{ enabled, steps, downWindows, upWindows, backoffStep, maxUpWindows, align, gpuBudgetRatio, gpuRecoverRatio, centered, forceScale }`: render each eye into less of its image when the GPU is the limit ([Dynamic scale](#dynamic-scale)). Needs the metrics (it turns them on) and `xr.perf.adaptive` |
+| `xr.layerSettings.sharpen` | `"off"` | the compositor's sharpening filter on the eye buffer (`XR_FB_composition_layer_settings`): `"scaled"` while the dynamic scale is under 1, `"always"` (`xr.perf.dynamicScale.sharpen` is read as the same key). `debug.webxr.sharpen` overrides it for a launch |
+| `xr.tradeCpuForGpu` | unset | Quest 3 / 3S: `-1` trades a GPU level for a CPU level (a CPU-bound game), `1` a CPU level for a GPU level, `0` says balanced (the manifest's `com.oculus.trade_cpu_for_gpu_amount`, written only when set) |
 | `gl.thread` | `true` (Quest) | run the page's GL calls on a GL thread; `adb shell setprop debug.webxr.glthread 0` overrides it |
 | `gl.pipeline` | `false` | with the thread: record the next XR frame while the GL thread draws this one (one frame more latency) |
 | `gl.threadRingMB` | `8` | the GL thread's command ring |
@@ -473,6 +482,56 @@ leaves one off carries none of its native code or permissions, and its page does
 | `debug.workers` | `false` | log every worker message |
 | `debug.codeCache` | `true` | V8 code caches for the page's and the workers' scripts, saved during the first launch and reused on the next (keyed on the APK's version and install time). On Android they are saved when no frame is watched: the session losing focus, the page hidden, the app paused |
 | `mode` | `js` | `native-clear`: no page at all, only a cleared stereo frame (a bring-up test) |
+
+### Dynamic scale
+
+`"xr": { "perf": { "dynamicScale": { "enabled": true } } }` lets the host lower the resolution a game renders at
+while its GPU is the limit, and raise it again afterwards. The eye buffer keeps its size; the page is handed smaller
+viewports inside it (`XRWebGLLayer.getViewport`, `XRWebGLBinding.getViewSubImage(...).viewport`, the mechanism
+`XRView.requestViewportScale` has in a browser) and the host submits that same rect to the compositor, which
+stretches it over the view. The scale follows the governor above, on the runtime's own measurements
+(`XR_META_performance_metrics`):
+
+- down one step of `steps` (`[1, 0.9, 0.82, 0.78]`) after `downWindows` (3) bad windows in a row while already at
+  BOOST **and** with the app's GPU time at `gpuBudgetRatio` (0.85) of the frame or more. Missed frames alone never
+  lower it: a page that is slow on its own thread keeps its resolution;
+- up one step after `upWindows` (15) windows with the GPU time under `gpuRecoverRatio` (0.70) of the frame; a step up
+  that had to be taken back within three windows costs `backoffStep` (10) more windows the next time, up to
+  `maxUpWindows` (45);
+- extents are multiples of `align` (16) pixels; each step is logged once (`perf: dynamic scale -> 0.90 (...)`).
+
+BOOST is kept while the scale is under 1 (resolution comes back first), within `xr.perf.maxBoostWindows`. On a
+Quest 3 at 72 Hz a fragment-bound test page went 1 -> 0.9 -> 0.82 within ten seconds of the load starting and came
+back in two steps over forty seconds once it stopped; at 0.82 its GPU time was 11 ms (0.79 of the frame), it still
+missed five frames a second, and the scale stayed there, 0.79 being under `gpuBudgetRatio`: a game that would
+rather give up more resolution than miss frames sets a lower ratio. A page busy on its own thread (17 ms of
+script a frame, GPU idle) was boosted and kept its resolution.
+
+Where the runtime has no `XR_EXT_performance_settings` or no metrics, or with `xr.perf.enabled` / `adaptive` off,
+the scale stays at 1 and the log says why.
+`"forceScale": 0.9` holds one scale instead (0.5 to 1), with no governor, metrics or `enabled` needed.
+
+What the page has to do is what WebXR already asks: draw each view into the viewport it is given **that frame**.
+three.js and Wonderland Engine read the viewport every frame. A page that reads its viewports once and keeps them
+is still shown right, at the scale it read: a new rect reaches the viewports only when the page asks for one, and
+the rect the host submits is always the one the page holds. What cannot be right is a page that asks for the
+viewport and then does not draw into it (a post-processing chain that renders elsewhere and copies a whole buffer
+into the XR framebuffer): leave the scale off for such a page. `gl.viewport` and `gl.scissor` are not touched, and
+the framebuffer, `framebufferWidth` and the texture sizes stay those of the whole eye.
+
+The rect sits in the lower left corner of each eye's image, as a browser's does. Fixed foveation is not rescaled
+with it. Measured on a Quest 3 (v210) at a scale of 0.8 with foveation high: on an `XRWebGLLayer` (one double-wide
+image) the full-rate region moves with the rect and stays about where it was in the picture; on a projection
+layer's texture array it stays where it was in the texture, so the picture's full-rate band sits an eighth of the
+image higher than at full size. `"centered": true` puts the rect in the middle of the image instead, which keeps
+that band in the middle for a texture array (and makes the full-rate region smaller on an `XRWebGLLayer`); it is
+for a page with projection layers and foveation, and off by default.
+
+`node tools/bridge.mjs shot --eye` returns the rect the page drew, not the whole eye buffer.
+`adb shell setprop debug.webxr.scale 0.8` holds every session of the next launch at one scale (0.5 to 1), with or
+without the key, to see what a page makes of it (`debug.webxr.scalecenter 1` centres it); `apps/hello-scale` is a
+test card for it, with every way of drawing a view (`XRWebGLLayer` with and without antialiasing, projection
+layers side by side, as a texture array, with multiview and with multisampled multiview).
 
 ## The headset's cameras
 
@@ -565,7 +624,7 @@ ANGLE slice, plus 10 to 17 GB of checkouts. Each archive carries the licences of
 npm run test:runtime                                   # the JS runtime against fake natives (node --test)
 cmake -S host -B build-tests -G Ninja -DHOST_TESTS=ON && ninja -C build-tests
 # no Ninja on PATH? the SDK's: -DCMAKE_MAKE_PROGRAM="$(ls tools/sdk/android/cmake/*/bin/ninja)"
-for t in json_test loop_test gc_policy_test audio_test image_test raster_test gl_queue_test render_models_test anchors_test layers_test xr_swapchain_guard_test camera_test storage_test video_test xr_window_state_test activity_entry_test program_cache_test http_body_test; do build-tests/$t; done
+for t in json_test loop_test gc_policy_test audio_test image_test raster_test gl_queue_test render_models_test anchors_test layers_test xr_swapchain_guard_test camera_test perf_governor_test storage_test video_test xr_window_state_test activity_entry_test program_cache_test http_body_test; do build-tests/$t; done
 node tools/test.mjs                                    # on a headset: every app in apps/ against its expected.png
 ```
 
@@ -588,8 +647,8 @@ runtime/     the browser surface in JavaScript (runtime/src) and its tests (runt
 android/     the Gradle shell that packs the native library, the runtime and the game into an APK
 apps/        test apps (hello-xr, hello-js, hello-rtc, hello-voice, hello-intl, hello-mic, hello-camera, hello-video,
              hello-anchors, hello-persistent-anchors, hello-shared, hello-storage, hello-sw, hello-detach,
-             hello-horizon, hello-pacing, hello-fetch, hello-layers, hello-program-cache, gl-bench) and the IWSDK
-             benchmark scenes
+             hello-horizon, hello-pacing, hello-fetch, hello-layers, hello-program-cache, hello-scale, gl-bench)
+             and the IWSDK benchmark scenes
 tools/       setup scripts, the builders (pack, mac, win, linux, ios), device, bridge, profile, test, bench
 licenses/    the licence texts of the third-party software the apps contain
 third_party/ downloaded by the setup scripts (gitignored)
