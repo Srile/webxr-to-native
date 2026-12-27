@@ -511,13 +511,15 @@ ANGLE slice, plus 10 to 17 GB of checkouts. Each archive carries the licences of
 npm run test:runtime                                   # the JS runtime against fake natives (node --test)
 cmake -S host -B build-tests -G Ninja -DHOST_TESTS=ON && ninja -C build-tests
 # no Ninja on PATH? the SDK's: -DCMAKE_MAKE_PROGRAM="$(ls tools/sdk/android/cmake/*/bin/ninja)"
-for t in json_test loop_test audio_test image_test raster_test gl_queue_test render_models_test anchors_test camera_test storage_test video_test; do build-tests/$t; done
+for t in json_test loop_test audio_test image_test raster_test gl_queue_test render_models_test anchors_test camera_test storage_test video_test xr_window_state_test activity_entry_test; do build-tests/$t; done
 node tools/test.mjs                                    # on a headset: every app in apps/ against its expected.png
 ```
 
 The native unit tests need the sources `tools/setup-linux.sh --sources` (or `tools/setup.sh`) fetches;
 `storage_test` is built once `tools/setup-storage.sh` has fetched SQLite. `video_test` decodes its clips only where
-pkg-config finds a libvpx; without one it tests the demuxer and the colour conversion alone.
+pkg-config finds a libvpx; without one it tests the demuxer and the colour conversion alone. `activity_entry_test`
+(the Quest activity entry of `android.nonBlockingLifecycle` over the NDK's own `native_app_glue`, libandroid
+stubbed) is built where the NDK is (`tools/setup.sh`), on macOS and Linux.
 `apps/bench` holds IWSDK stress scenes that run unchanged in Quest Browser and on the host, for comparing frame
 costs (`tools/bench.mjs`).
 

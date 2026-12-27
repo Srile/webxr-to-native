@@ -1,17 +1,26 @@
-// Android's UI thread must never wait for the host thread's page work, not even on window loss or app close.
+// With host.json android.nonBlockingLifecycle Android's UI thread is not held for the host thread's page work.
 // Built with the NDK's own native_app_glue (android_native_app_glue.c, compiled in) and the Quest activity entry
-// (android/quest_entry.cpp); libandroid symbols (looper, input queue, configuration, ANativeWindow refcounting) are
-// stubbed below. The "host thread" is the glue's app thread running android_main here: it reads its command pipe
+// (android/quest_entry.cpp) for this machine (host/CMakeLists.txt HOST_TESTS: the NDK's android/ headers, no
+// Android); libandroid symbols (looper, input queue, configuration, ANativeWindow refcounting, the activity's finish)
+// are stubbed below. The "host thread" is the glue's app thread running android_main here: it reads its command pipe
 // except while a simulated "page pass" keeps it busy.
 //   1. Stock glue alone: onStart, onResume, a new window, a new input queue, onNativeWindowDestroyed, and onDestroy
 //      each hold the UI thread for the whole pass.
-//   2. Quest entry: all of them return at once during a long pass; ANativeWindow_acquire keeps a destroyed window
-//      alive until the host thread unbinds its surface and releases it (refcount drops to 0 with no leak).
-//   3. A window destroyed or replaced before the host took it: never bound, returns at once, refcount drops to 0.
+//   2. Quest entry: the lifecycle callbacks and a new window return at once during a long pass. A destroyed window
+//      the host thread holds is waited for, as the stock glue does, while the host thread polls (it is released when
+//      the callback returns), but only for the bound during a long pass: ANativeWindow_acquire then keeps it alive
+//      until the host thread unbinds its surface and releases it (refcount drops to 0 with no leak).
+//   3. A window destroyed or replaced before the host took it: never bound, not waited for, refcount drops to 0.
 //   4. Key input is finished on the UI thread, unhandled, and never reaches the host thread; duplicate input queue
 //      replacement detaches the old queue cleanly and ALooper_forThread() == nullptr recovers via ALooper_prepare(0).
-//   5. onDestroy returns at once during a long pass, sets destroying(), starts the stop timer on the UI thread
-//      immediately, and leaves android_app valid until android_main reads APP_CMD_DESTROY and exits.
+//   5. What the host reads of the activity are copies that outlive it; finishing the activity reaches Android before
+//      onDestroy and never after.
+//   6. onPause asks the host thread for the saves. onDestroy sets destroying(), asks again, and waits for the host
+//      thread to end, but during a long pass only for its bound (and not the grace on top once the saves are
+//      written). The commands queued before it still reach the host thread, in order. The stop timer starts on the
+//      UI thread, asks a host thread still in a pass for the saves again and ends once they are written, gives one
+//      already in its teardown the grace, does not ask one whose teardown has written them, and starts only once.
+#include <android/asset_manager_jni.h>
 #include <android/input.h>
 #include <android/looper.h>
 #include <android/native_activity.h>
@@ -24,23 +33,13 @@
 #include <cstdlib>
 #include <map>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
-#ifdef ACTIVITY_ENTRY_STOCK
-#define webxrhost_onCreateQuest ANativeActivity_onCreate
-namespace host { namespace quest {
-bool destroying() { return false; }
-ANativeWindow* takeWindow(android_app* a) { return a->window; }
-void releaseWindow(android_app*, ANativeWindow*) {}
-void armStopTimer() {}
-void setStopTimerForTest(int, void (*)()) {}
-} }
-#else
 #include "android/quest_entry.h"
 extern "C" void webxrhost_onCreateQuest(ANativeActivity* activity, void* savedState, size_t savedStateSize);
-#endif
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "activity_entry_test: FAILED %s (line %d)\n", #x, __LINE__); exit(1); } } while (0)
 
@@ -76,6 +75,15 @@ void clearSeen() { std::lock_guard<std::mutex> l(g_mu); g_seen.clear(); }
 bool waitSeen(size_t n, int ms = 3000) { const long long end = nowMs() + ms; while (nowMs() < end) { if (seen().size() >= n) return true; std::this_thread::sleep_for(std::chrono::milliseconds(2)); } return false; }
 template <class F> long long timed(F&& f) { const long long t0 = nowMs(); f(); return nowMs() - t0; }
 
+std::atomic<int> g_flushAsked{0};
+bool g_flushAnswers = true;
+// As the host's: the request is queued for the host thread, which answers from there a moment later.
+bool onFlushAsked(void*) {
+  g_flushAsked.fetch_add(1);
+  if (g_flushAnswers) std::thread([] { std::this_thread::sleep_for(std::chrono::milliseconds(5)); host::quest::savesFlushed(false); }).detach();
+  return true;
+}
+std::vector<ANativeActivity*> g_finishCalls;
 std::atomic<int> g_stopFired{0};
 std::atomic<long long> g_stopFiredAt{0};
 void onStopTimeout() { g_stopFiredAt.store(nowMs(), std::memory_order_release); g_stopFired.fetch_add(1, std::memory_order_acq_rel); }
@@ -92,6 +100,8 @@ bool g_finishedOnUi = true;
 
 extern "C" {
 int __android_log_print(int, const char*, const char*, ...) { return 0; }
+void ANativeActivity_finish(ANativeActivity* a) { g_finishCalls.push_back(a); }
+AAssetManager* AAssetManager_fromJava(JNIEnv*, jobject) { return nullptr; }
 void ANativeWindow_acquire(ANativeWindow* w) {
   std::lock_guard<std::mutex> l(g_winMu);
   auto it = g_winRefs.find(w);
@@ -161,8 +171,8 @@ void android_main(android_app* app) {
         reported = w;
       } else if (cmd == APP_CMD_TERM_WINDOW) {
         if (g_boundWindow && winRefs(g_boundWindow) <= 0) g_unbindSawAliveWindow = false;
-        host::quest::releaseWindow(a, g_boundWindow);
-        g_boundWindow = nullptr;
+        ANativeWindow* const bound = g_boundWindow; g_boundWindow = nullptr;
+        host::quest::releaseWindow(a, bound);
         reported = nullptr;
       }
     }
@@ -174,17 +184,20 @@ void android_main(android_app* app) {
     pollfd p{app->msgread, POLLIN, 0};
     if (poll(&p, 1, 2) > 0 && (p.revents & POLLIN)) app->cmdPollSource.process(app, &app->cmdPollSource);
   }
+  host::quest::hostDoneForTest();  // the app's android_main ends the process here
 }
 }  // extern "C"
 
 namespace {
 constexpr int kPass = 400;
 constexpr int kAtOnce = 100;
+constexpr int kBound = 150;  // onNativeWindowDestroyed's longest wait, here
 
 struct Activity {
   ANativeActivityCallbacks cb{};
   ANativeActivity a{};
-  explicit Activity(void (*entry)(ANativeActivity*, void*, size_t)) {
+  explicit Activity(void (*entry)(ANativeActivity*, void*, size_t), const ANativeActivity* proto = nullptr) {
+    if (proto) a = *proto;
     a.callbacks = &cb;
     entry(&a, nullptr, 0);
     CHECK(a.instance != nullptr);
@@ -231,10 +244,15 @@ int main() {
   g_uiHasLooper = true; g_uiLooperPrepared = 0; g_uiLooperPrepareOpts = -1;
   g_boundWindow = nullptr; g_unbindSawAliveWindow = true;
 
-  // 2. Quest entry: nothing waits for the pass, including onNativeWindowDestroyed.
+  // 2. Quest entry: the lifecycle and a new window do not wait for the pass.
   g_useQuestWindow = true;
-  host::quest::setStopTimerForTest(150, onStopTimeout);
-  Activity act(webxrhost_onCreateQuest);
+  host::quest::setStopTimerForTest(150, 200, onStopTimeout);
+  host::quest::setStopFlush(onFlushAsked, nullptr);
+  CHECK(!host::quest::active());
+  char filesDir[] = "/data/user/0/test/files";
+  ANativeActivity proto{}; proto.vm = (JavaVM*)0x10; proto.assetManager = (AAssetManager*)0x20; proto.internalDataPath = filesDir;
+  Activity act(webxrhost_onCreateQuest, &proto);
+  CHECK(host::quest::active() && !host::quest::destroying());
   {
     ANativeWindow* w2 = androidCreateWindow(2);
     busy(kPass * 2);
@@ -247,6 +265,7 @@ int main() {
     at([&] { state = act.cb.onSaveInstanceState(&act.a, &saved); });
     at([&] { act.cb.onPause(&act.a); });
     at([&] { act.cb.onStop(&act.a); });
+    at([&] { act.cb.onConfigurationChanged(&act.a); });
     at([&] { act.cb.onStart(&act.a); });
     at([&] { act.cb.onResume(&act.a); });
     CHECK(worst < kAtOnce && nowMs() < g_busyUntil);
@@ -254,26 +273,42 @@ int main() {
     CHECK(waitSeen(7));
     const auto s = seen();
     const int32_t want[7] = {APP_CMD_START, APP_CMD_RESUME, APP_CMD_INIT_WINDOW, APP_CMD_PAUSE, APP_CMD_STOP, APP_CMD_START, APP_CMD_RESUME};
-    CHECK(s.size() == 7);
+    CHECK(s.size() == 7);  // and no APP_CMD_CONFIG_CHANGED: the glue's handler would read the activity on the host thread
     for (int i = 0; i < 7; ++i) CHECK(s[i].first == want[i]);
     CHECK(s[2].second == w2);
     CHECK(act.app()->activityState == APP_CMD_RESUME);
     CHECK(winRefs(w2) >= 2);
 
+    // 2a. The host thread holds the window and is in a long pass: the UI thread waits the bound, no longer, and the
+    //     window outlives Android's own reference until the host thread has dropped its surface.
     clearSeen();
+    host::quest::setWindowWaitForTest(kBound);
     busy(kPass);
     const long long winLost = timed([&] { act.cb.onNativeWindowDestroyed(&act.a, w2); });
     const bool lostDuringPass = nowMs() < g_busyUntil;
     androidReleaseWindow(w2);
-    CHECK(winLost < kAtOnce && lostDuringPass);
+    CHECK(winLost >= kBound - 20 && winLost < kBound + kAtOnce && lostDuringPass);
     CHECK(winRefs(w2) >= 1);
     CHECK(waitSeen(1));
     CHECK(seen().size() == 1 && seen()[0].first == APP_CMD_TERM_WINDOW && act.app()->window == nullptr);
     CHECK(g_unbindSawAliveWindow);
     CHECK(winRefs(w2) == 0);
+
+    // 2b. The host thread holds the window and is polling: the callback returns once the window is released (the
+    //     stock glue's order), well within the bound.
+    clearSeen();
+    host::quest::setWindowWaitForTest(3000);
+    ANativeWindow* w6 = androidCreateWindow(6);
+    act.cb.onNativeWindowCreated(&act.a, w6);
+    CHECK(waitSeen(1) && g_boundWindow == w6 && winRefs(w6) == 3);  // Android's, the entry's, the host thread's
+    const long long idleLost = timed([&] { act.cb.onNativeWindowDestroyed(&act.a, w6); });
+    CHECK(idleLost < kAtOnce);
+    CHECK(winRefs(w6) == 1 && g_boundWindow == nullptr && g_unbindSawAliveWindow);
+    androidReleaseWindow(w6);
+    CHECK(waitSeen(2) && winRefs(w6) == 0);
   }
 
-  // 3. Window destroyed or replaced before the host took it.
+  // 3. Window destroyed or replaced before the host took it: not waited for, whatever the bound.
   {
     clearSeen();
     ANativeWindow* w3 = androidCreateWindow(3);
@@ -370,26 +405,90 @@ int main() {
     CHECK(act.app()->inputQueue == nullptr);
   }
 
-  // 5. onDestroy returns at once during a long pass, starts stop timer on UI thread, leaves android_app valid.
+  // 5. The host's view of the activity: copies taken in onCreate, and a finish that reaches Android only while the
+  //    activity exists.
   {
-    act.cb.onPause(&act.a); act.cb.onStop(&act.a);
+    act.a.vm = nullptr; act.a.assetManager = nullptr; act.a.internalDataPath = nullptr; filesDir[0] = 'X';
+    CHECK(host::quest::javaVm(act.app()) == (JavaVM*)0x10);
+    CHECK(host::quest::assetManager(act.app()) == (AAssetManager*)0x20);
+    CHECK(host::quest::filesDir(act.app()) && std::string(host::quest::filesDir(act.app())) == "/data/user/0/test/files");
+    CHECK(host::quest::activityObject(act.app()) == nullptr);  // no JNIEnv here: no global ref to take
+    CHECK(g_finishCalls.empty());
+    host::quest::finishActivity(act.app());
+    CHECK(g_finishCalls.size() == 1 && g_finishCalls[0] == &act.a);
+  }
+
+  // 6. onPause asks the host thread for the saves; onDestroy during a long pass asks again and waits its bound, no
+  //    longer; what was queued before it is still delivered, in order; the stop timer starts on the UI thread and
+  //    asks the host thread (still in its pass) once more.
+  {
+    clearSeen();
     g_stopFired.store(0, std::memory_order_release);
     g_stopFiredAt.store(0, std::memory_order_release);
-    busy(kPass);
+    host::quest::setStopTimerForTest(300, 200, onStopTimeout);
+    host::quest::setStopFlush(onFlushAsked, nullptr);
+    host::quest::setDestroyWaitForTest(kBound, 300);
+    busy(kPass * 2);
     const long long passEnd = g_busyUntil.load();
+    const int askedBefore = g_flushAsked.load();
+    const long long paused = timed([&] { act.cb.onPause(&act.a); });
+    CHECK(paused < kAtOnce && g_flushAsked.load() == askedBefore + 1);
+    g_flushAsked.store(0);
+    act.cb.onStop(&act.a);
     const long long destroyed = timed([&] { act.destroy(); });
     const bool duringPass = nowMs() < passEnd;
-    CHECK(destroyed < kAtOnce && duringPass);
+    CHECK(destroyed >= kBound - 20 && destroyed < kBound + kAtOnce && duringPass);  // the bound, and not the grace on top: the answer came
     CHECK(host::quest::destroying());
+    CHECK(g_flushAsked.load() == 1);
+    host::quest::finishActivity(act.app());  // the ANativeActivity is Android's to delete now: never touched
+    CHECK(g_finishCalls.size() == 1);
     const long long waitEnd = nowMs() + 1000;
     while (g_stopFired.load(std::memory_order_acquire) == 0 && nowMs() < waitEnd)
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
     CHECK(g_stopFired.load(std::memory_order_acquire) == 1);
+    CHECK(g_flushAsked.load() == 2);  // asked again (for what was written since), answered at once: no grace waited
     CHECK(g_stopFiredAt.load(std::memory_order_acquire) < passEnd);
     host::quest::armStopTimer();
     CHECK(waitDestroyed(act.app()));
+    const auto s = seen();
+    CHECK(s.size() == 3 && s[0].first == APP_CMD_PAUSE && s[1].first == APP_CMD_STOP && s[2].first == APP_CMD_DESTROY);
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     CHECK(g_stopFired.load(std::memory_order_acquire) == 1);
+
+    // A host thread that polls its looper ends inside onDestroy's wait (in the app it ends the process): onDestroy
+    // returns with it, and the stop timer does not ask for saves the teardown has written. The test's host thread
+    // has gone with the activity above, so its end is played here.
+    g_stopFired.store(0);
+    host::quest::setStopTimerForTest(150, 100, onStopTimeout);
+    host::quest::setStopFlush(onFlushAsked, nullptr);
+    host::quest::setDestroyWaitForTest(3000, 300);
+    g_flushAnswers = false; g_flushAsked.store(0);
+    std::thread hostEnd([] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(60));
+      host::quest::hostTeardown(); host::quest::savesFlushed(true); host::quest::hostDoneForTest();
+    });
+    const long long withHost = timed([&] { act.destroy(); });
+    hostEnd.join();
+    CHECK(withHost >= 60 - 20 && withHost < 60 + kAtOnce);
+    const long long timerEnd = nowMs() + 1000;
+    while (g_stopFired.load() == 0 && nowMs() < timerEnd) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    CHECK(g_stopFired.load() == 1 && g_flushAsked.load() == 1);  // onDestroy's own, before the teardown; none after
+
+    // A host thread that does not answer gets the whole grace; one that has reached its teardown is not asked (it
+    // writes the saves itself, first thing) and gets the grace too.
+    for (int teardown = 0; teardown < 2; ++teardown) {
+      g_stopFired.store(0); g_flushAsked.store(0); g_flushAnswers = false;
+      host::quest::setStopTimerForTest(50, 150, onStopTimeout);
+      host::quest::setStopFlush(onFlushAsked, nullptr);
+      if (teardown) host::quest::hostTeardown();
+      const long long t0 = nowMs();
+      host::quest::armStopTimer();
+      const long long end = nowMs() + 1000;
+      while (g_stopFired.load() == 0 && nowMs() < end) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      CHECK(g_stopFired.load() == 1);
+      CHECK(g_stopFiredAt.load() - t0 >= 50 + 150 - 20);
+      CHECK(g_flushAsked.load() == (teardown ? 0 : 1));
+    }
   }
 
   puts("activity_entry_test: ok");
