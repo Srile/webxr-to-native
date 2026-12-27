@@ -1,0 +1,11 @@
+{
+  "app": { "name": "hello-scale", "package": "gg.dmnshd.webxrhost.helloscale" },
+  "mode": "js",
+  "web": { "origin": "https://app.local", "query": "" },
+  "xr": {
+    "autoEnter": true, "preferredRate": 72,
+    "perf": { "metrics": true, "dynamicScale": { "enabled": true } },
+    "layerSettings": { "sharpen": "scaled" }
+  },
+  "debug": { "inspector": true, "port": 9243 }
+}
