@@ -679,7 +679,8 @@ def emit_fast(row):
     elif kind == 'cb': params += ['v8::Local<v8::Value> arr', 'uint32_t off']
     if kind in ('uv', 'um', 'av', 'cb'): params += ['v8::FastApiCallbackOptions& o']
     plist = ', '.join(('(const void*)(intptr_t)p%d' % i) if k == 'ptr' else 'p%d' % i for i, (k, _) in enumerate(argl))
-    S = (lambda e: e) if q else (lambda e: 'GLQ_SYNC(%s)' % e)
+    has_ptr = any(k in ('p', 'ptr') for k, _ in argl)
+    S = (lambda e: e) if (q and not has_ptr) else (lambda e: 'GLQ_SYNC(%s)' % e)
     out = ['#if HOST_FAST_API', 'static %s ff_%s(%s) {' % (FAST_RET[ret], js, ', '.join(params))]
     w = out.append
     out.extend(pre)
@@ -716,7 +717,7 @@ def emit_fast(row):
         w('  ++wgl::drawCalls;')
         w('  %s(p0, p1, (const %s*)v.data);' % (fn, ct))
     elif kind == 'ext':
-        w('  wgl::ext.%s(%s);' % (gl[4:], plist))
+        w('  %s;' % S('wgl::ext.%s(%s)' % (gl[4:], plist)))
         if js in AFTER: w('  ' + AFTER[js])
     else:
         call = S('%s(%s)' % (CALL_AS.get(js, gl), plist))
@@ -859,9 +860,12 @@ def emit_queue_branch(row, argl):
     op = queue_ops()[js]
     out = []
     w = out.append
+    ptrs = [i for i, (k, _) in enumerate(argl) if k in ('p', 'ptr')]
+    if ptrs and q in ('plain', 'ext', 'del'):
+        w('  if (%s) { wgl::synthError(GL_INVALID_VALUE); return; }' % ' || '.join('p%d < 0' % i for i in ptrs))
     guard = '  if (glq::active() && !glq::onGLThread()'
-    for i, (k, o) in enumerate(argl):
-        if k in ('p', 'ptr'): guard += ' && p%d >= 0 && p%d <= 0x7fffffff' % (i, i)
+    for i in ptrs:
+        guard += ' && p%d <= 0x7fffffff' % i
     guard += ') {'
     if q in ('plain', 'ext', 'del'):
         words = [word_expr(k, o, 'p%d' % i) for i, (k, o) in enumerate(argl)]
@@ -911,7 +915,8 @@ def emit_cpp():
         b = body.append
         b('static void f_%s(const Args& a) {' % js)
         q = queue_kind(row)
-        S = (lambda e: e) if q else (lambda e: 'GLQ_SYNC(%s)' % e)   # a queued row's direct call runs where it is
+        has_ptr = any(k in ('p', 'ptr') for k, _ in argl)
+        S = (lambda e: e) if (q and not has_ptr) else (lambda e: 'GLQ_SYNC(%s)' % e)   # a queued row's direct call runs where it is (ptr fallbacks > 2^31 sync to GL thread)
         needs_iso = any(k == 'str' for k, _ in argl) or any(x in gl for x in ('uv:', 'um:', 'av:', 'cb:'))
         if needs_iso: b('  v8::Isolate* iso = a.GetIsolate(); (void)iso;')
         for i, (k, o) in enumerate(argl):
@@ -961,7 +966,7 @@ def emit_cpp():
             b('  ++wgl::drawCalls;')
             b('  %s(p0, p1, (const %s*)v.data);' % (fn, ct))
         elif gl.startswith('ext:'):
-            b('  wgl::ext.%s(%s);' % (gl[4:], plist))
+            b('  %s;' % S('wgl::ext.%s(%s)' % (gl[4:], plist)))
             if js in AFTER: b('  ' + AFTER[js])
         else:
             call = S('%s(%s)' % (CALL_AS.get(js, gl), plist))

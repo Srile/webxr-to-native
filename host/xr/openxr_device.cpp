@@ -385,6 +385,7 @@ bool OpenXrDevice::createSwapchain(const SwapchainDesc& d) {
 }
 
 void OpenXrDevice::destroySwapchain() {
+  scWait_.reset();
   if (!scViews_.empty()) { glDeleteTextures((GLsizei)scViews_.size(), scViews_.data()); scViews_.clear(); }
   if (swapchain_) { xrDestroySwapchain(swapchain_); swapchain_ = XR_NULL_HANDLE; scImages_.clear(); }
   fovApplied_ = -1;
@@ -559,15 +560,29 @@ void OpenXrDevice::locateWaited(XrFrameInfo& out, double loopNowMs) {
 void OpenXrDevice::acquire(XrFrameInfo& out) {
   BindingGuard keep("xr acquire", &bindGuardHits_, bindGuardFrames_ > 0);
   const double tE = xrNowMs();
-  out.colorTexture = 0; out.width = scW_; out.height = scH_; out.arraySize = scArray_;
+  out.colorTexture = 0; out.swapchainSerial = 0; out.width = scW_; out.height = scH_; out.arraySize = scArray_;
   if (out.shouldRender && swapchain_) {
-    XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-    if (XR_SUCCEEDED(xrAcquireSwapchainImage(swapchain_, &ai, &out.imageIndex))) {
-      XrSwapchainImageWaitInfo wi2{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO}; wi2.timeout = XR_INFINITE_DURATION;
-      if (XR_SUCCEEDED(xrWaitSwapchainImage(swapchain_, &wi2))) out.colorTexture = scImages_[out.imageIndex];
-      else { xrReleaseSwapchainImage(swapchain_, nullptr); }
-      prof_[4] += xrNowMs() - tE; profN_++;
-    }
+    int waitRes = 0;
+    const auto st = swapchainAcquireAndWait(
+        scWait_, scImages_.size(), out.imageIndex,
+        [&](uint32_t& idx) -> int {
+          XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+          const XrResult ar = xrAcquireSwapchainImage(swapchain_, &ai, &idx);
+          if (XR_FAILED(ar)) HOST_LOGW("xrAcquireSwapchainImage: %s", xrResultName(instance_, ar));
+          return (int)ar;
+        },
+        [&]() -> int {
+          XrSwapchainImageWaitInfo wi2{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO}; wi2.timeout = kSwapchainWaitNs;
+          return (int)xrWaitSwapchainImage(swapchain_, &wi2);
+        },
+        [&]() {
+          XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+          xrReleaseSwapchainImage(swapchain_, &ri);
+        },
+        &waitRes);
+    if (st == SwapchainAcquireStatus::kReady) { out.colorTexture = scImages_[out.imageIndex]; out.swapchainSerial = swapchainSerial_; }
+    else if (st != SwapchainAcquireStatus::kAcquireFailed) HOST_LOGW("xrWaitSwapchainImage: %s", xrResultName(instance_, (XrResult)waitRes));
+    if (st != SwapchainAcquireStatus::kAcquireFailed) { prof_[4] += xrNowMs() - tE; profN_++; }
   }
 }
 
@@ -587,13 +602,14 @@ void OpenXrDevice::bindGuardFrameDone() {
   bindGuardHits_ = 0;
 }
 void OpenXrDevice::endFrameGuarded(const XrFrameInfo& f, bool submit) {
-  if (f.colorTexture) { XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO}; xrReleaseSwapchainImage(swapchain_, &ri); }
+  const bool hasSwap = canReleaseEndFrameSwapchain(f.colorTexture, swapchain_ != XR_NULL_HANDLE, f.swapchainSerial, swapchainSerial_);
+  if (hasSwap) { XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO}; xrReleaseSwapchainImage(swapchain_, &ri); }
   XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
   const XrCompositionLayerBaseHeader* layers[2] = {(XrCompositionLayerBaseHeader*)&layer, nullptr};
   // Quest composites passthrough as a LAYER (the runtime offers only OPAQUE as a blend mode): it goes under the
   // projection layer, whose texels are then blended by their alpha — what the browser does for immersive-ar.
   XrFrameEndInfo ei{XR_TYPE_FRAME_END_INFO}; ei.displayTime = f.displayTime; ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-  if (submit && f.colorTexture && f.shouldRender) {
+  if (submit && f.shouldRender && canSubmitEndFrameProjection(hasSwap, f.viewCount)) {
     for (uint32_t i = 0; i < 2; ++i) {
       projViews_[i] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}; projViews_[i].pose = f.viewPose[i]; projViews_[i].fov = f.viewFov[i];
       projViews_[i].subImage.swapchain = swapchain_;

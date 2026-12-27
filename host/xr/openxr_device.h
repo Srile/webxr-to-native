@@ -12,6 +12,7 @@
 #include <functional>
 #include <string>
 #include <vector>
+#include "core/xr_swapchain_guard.h"
 #include "xr/xr_input.h"
 #include "xr/xr_scene.h"
 #include "xr/xr_anchors.h"
@@ -33,6 +34,7 @@ struct XrFrameInfo {
   XrViewInfo views[2];               // in the base (floor) space
   float localInBasePos[3] = {0, 0, 0}; float localInBaseQuat[4] = {0, 0, 0, 1}; // LOCAL space located in the base space
   uint32_t colorTexture = 0;         // acquired swapchain image (GL name), valid between beginFrame and endFrame
+  uint32_t swapchainSerial = 0;      // serial of the swapchain that owns colorTexture (0 if none acquired)
   uint32_t imageIndex = 0;
   int width = 0, height = 0, arraySize = 1;
   XrInputState input;
@@ -207,6 +209,7 @@ class OpenXrDevice {
   bool extLocalFloor_ = false, preferLocalFloor_ = false, envAlphaBlend_ = false;
   XrSwapchain swapchain_ = XR_NULL_HANDLE;
   std::vector<uint32_t> scImages_;
+  SwapchainWaitState scWait_;
   std::vector<uint32_t> scViews_;  // RGBA8 views of the images (SwapchainDesc::srgbView), deleted with the swapchain
   int scW_ = 0, scH_ = 0, scArray_ = 1, recW_ = 0, recH_ = 0, viewCount_ = 2;
   int64_t scFormat_ = 0;

@@ -367,3 +367,56 @@ test('projection layer: each visible frame re-points the opaque colorTexture, th
     await s.end()
   }
 })
+
+test('XRWebGLLayer does not attach texture 0 or clear when colorTexture is 0 (swapchain timeout)', async () => {
+  const h = harness({ clearFrame: true })
+  const gl = fakeGL()
+  gl._n = { clearFrame: (...a) => gl.calls.push(['clearFrame', ...a]) }
+  const s = await h.session()
+  const layer = new h.g.XRWebGLLayer(s, gl)
+  s.updateRenderState({ baseLayer: layer })
+  h.frame[F.COLOR_TEX] = 41
+  h.tick()
+  const beforeAttach = gl.calls.filter((c) => c[0] === 'framebufferTexture2D')
+  assert.equal(beforeAttach.length, 1)
+  assert.equal(beforeAttach[0][2].__name, 41)
+  gl.calls.length = 0
+  // Simulated swapchain wait timeout: colorTexture === 0 while shouldRender === 1.
+  h.frame[F.COLOR_TEX] = 0
+  h.tick()
+  const zeroAttach = gl.calls.filter((c) => c[0] === 'framebufferTexture2D')
+  const zeroClear = gl.calls.filter((c) => c[0] === 'clear' || c[0] === 'clearFrame')
+  assert.equal(zeroAttach.length, 0, 'must not attach texture 0 (detaching color attachment)')
+  assert.equal(zeroClear.length, 0, 'must not clear an unacquired swapchain FBO')
+})
+
+test('projection layer skips _reattachOpaque and _clearOpaque and updates _setXrOpaqueAcquired when colorTexture is 0', async () => {
+  const h = harness({ clearFrame: true })
+  const order = []
+  const acq = []
+  const ctx = {
+    _reattachOpaque: (t) => order.push(['reattach', t._name]),
+    _clearOpaque: (t, alpha) => order.push(['clear', t._name, alpha]),
+  }
+  h.g.__hostOpaqueTexture = (nameOf) => ({ _opaque: true, _ctx: ctx, get _name() { return nameOf() } })
+  h.g.__hostGL = () => ({
+    __hostXrFrameStart() {},
+    _setXrOpaqueAcquired(v) { acq.push(!!v) },
+  })
+  const s = await h.session()
+  const binding = new h.g.XRWebGLBinding(s, fakeGL())
+  const layer = binding.createProjectionLayer({ textureType: 'texture-array' })
+  s.updateRenderState({ layers: [layer] })
+  const floor = await s.requestReferenceSpace('local-floor')
+  const cb = (t, f) => { binding.getViewSubImage(layer, f.getViewerPose(floor).views[0]); s.requestAnimationFrame(cb) }
+  s.requestAnimationFrame(cb)
+  h.frame[F.COLOR_TEX] = 41; h.tick()
+  order.length = 0
+  h.frame[F.COLOR_TEX] = 0; h.tick()
+  assert.deepEqual(order, [], 'colorTexture === 0 must skip _reattachOpaque and _clearOpaque')
+  h.frame[F.COLOR_TEX] = 42; h.tick()
+  assert.deepEqual(order, [['reattach', 42], ['clear', 42, 0]])
+  assert.deepEqual(acq, [true, false, true])
+  await s.end()
+  assert.equal(acq[acq.length - 1], true, 'ending session resets _setXrOpaqueAcquired(true)')
+})

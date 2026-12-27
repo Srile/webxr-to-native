@@ -506,16 +506,18 @@ static void f_drawElements(const Args& a) {
   GLint p1; if (!wgl::argI32(a, 1, p1)) return;
   GLenum p2; if (!wgl::argU32(a, 2, p2)) return;
   int64_t p3; if (!wgl::argI64(a, 3, p3)) return;
-  if (glq::active() && !glq::onGLThread() && p3 >= 0 && p3 <= 0x7fffffff) { glq::put(97u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3); return; }
+  if (p3 < 0) { wgl::synthError(GL_INVALID_VALUE); return; }
+  if (glq::active() && !glq::onGLThread() && p3 <= 0x7fffffff) { glq::put(97u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3); return; }
   ++wgl::drawCalls;
-  glDrawElements(p0, p1, p2, (const void*)(intptr_t)p3);
+  GLQ_SYNC(glDrawElements(p0, p1, p2, (const void*)(intptr_t)p3));
 }
 #if HOST_FAST_API
 static void ff_drawElements(v8::Local<v8::Object>, uint32_t p0, int32_t p1, uint32_t p2, double d3) {
   const int64_t p3 = wgl::toI64(d3);
-  if (glq::active() && !glq::onGLThread() && p3 >= 0 && p3 <= 0x7fffffff) { glq::put(97u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3); return; }
+  if (p3 < 0) { wgl::synthError(GL_INVALID_VALUE); return; }
+  if (glq::active() && !glq::onGLThread() && p3 <= 0x7fffffff) { glq::put(97u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3); return; }
   ++wgl::drawCalls;
-  glDrawElements(p0, p1, p2, (const void*)(intptr_t)p3);
+  GLQ_SYNC(glDrawElements(p0, p1, p2, (const void*)(intptr_t)p3));
 }
 static const v8::CFunction cf_drawElements = v8::CFunction::Make(ff_drawElements);
 #endif
@@ -1571,15 +1573,17 @@ static void f_vertexAttribPointer(const Args& a) {
   GLboolean p3; if (!wgl::argBool(a, 3, p3)) return;
   GLint p4; if (!wgl::argI32(a, 4, p4)) return;
   int64_t p5; if (!wgl::argI64(a, 5, p5)) return;
-  if (glq::active() && !glq::onGLThread() && p5 >= 0 && p5 <= 0x7fffffff) { glq::put(150u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)(p3 ? 1u : 0u), (uint32_t)p4, (uint32_t)p5); return; }
-  glVertexAttribPointer(p0, p1, p2, p3, p4, (const void*)(intptr_t)p5);
+  if (p5 < 0) { wgl::synthError(GL_INVALID_VALUE); return; }
+  if (glq::active() && !glq::onGLThread() && p5 <= 0x7fffffff) { glq::put(150u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)(p3 ? 1u : 0u), (uint32_t)p4, (uint32_t)p5); return; }
+  GLQ_SYNC(glVertexAttribPointer(p0, p1, p2, p3, p4, (const void*)(intptr_t)p5));
 }
 #if HOST_FAST_API
 static void ff_vertexAttribPointer(v8::Local<v8::Object>, uint32_t p0, int32_t p1, uint32_t p2, bool d3, int32_t p4, double d5) {
   const GLboolean p3 = d3 ? GL_TRUE : GL_FALSE;
   const int64_t p5 = wgl::toI64(d5);
-  if (glq::active() && !glq::onGLThread() && p5 >= 0 && p5 <= 0x7fffffff) { glq::put(150u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)(p3 ? 1u : 0u), (uint32_t)p4, (uint32_t)p5); return; }
-  glVertexAttribPointer(p0, p1, p2, p3, p4, (const void*)(intptr_t)p5);
+  if (p5 < 0) { wgl::synthError(GL_INVALID_VALUE); return; }
+  if (glq::active() && !glq::onGLThread() && p5 <= 0x7fffffff) { glq::put(150u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)(p3 ? 1u : 0u), (uint32_t)p4, (uint32_t)p5); return; }
+  GLQ_SYNC(glVertexAttribPointer(p0, p1, p2, p3, p4, (const void*)(intptr_t)p5));
 }
 static const v8::CFunction cf_vertexAttribPointer = v8::CFunction::Make(ff_vertexAttribPointer);
 #endif
@@ -1606,16 +1610,18 @@ static void f_copyBufferSubData(const Args& a) {
   int64_t p2; if (!wgl::argI64(a, 2, p2)) return;
   int64_t p3; if (!wgl::argI64(a, 3, p3)) return;
   int64_t p4; if (!wgl::argI64(a, 4, p4)) return;
-  if (glq::active() && !glq::onGLThread() && p2 >= 0 && p2 <= 0x7fffffff && p3 >= 0 && p3 <= 0x7fffffff && p4 >= 0 && p4 <= 0x7fffffff) { glq::put(152u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4); return; }
-  glCopyBufferSubData(p0, p1, p2, p3, p4);
+  if (p2 < 0 || p3 < 0 || p4 < 0) { wgl::synthError(GL_INVALID_VALUE); return; }
+  if (glq::active() && !glq::onGLThread() && p2 <= 0x7fffffff && p3 <= 0x7fffffff && p4 <= 0x7fffffff) { glq::put(152u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4); return; }
+  GLQ_SYNC(glCopyBufferSubData(p0, p1, p2, p3, p4));
 }
 #if HOST_FAST_API
 static void ff_copyBufferSubData(v8::Local<v8::Object>, uint32_t p0, uint32_t p1, double d2, double d3, double d4) {
   const int64_t p2 = wgl::toI64(d2);
   const int64_t p3 = wgl::toI64(d3);
   const int64_t p4 = wgl::toI64(d4);
-  if (glq::active() && !glq::onGLThread() && p2 >= 0 && p2 <= 0x7fffffff && p3 >= 0 && p3 <= 0x7fffffff && p4 >= 0 && p4 <= 0x7fffffff) { glq::put(152u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4); return; }
-  glCopyBufferSubData(p0, p1, p2, p3, p4);
+  if (p2 < 0 || p3 < 0 || p4 < 0) { wgl::synthError(GL_INVALID_VALUE); return; }
+  if (glq::active() && !glq::onGLThread() && p2 <= 0x7fffffff && p3 <= 0x7fffffff && p4 <= 0x7fffffff) { glq::put(152u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4); return; }
+  GLQ_SYNC(glCopyBufferSubData(p0, p1, p2, p3, p4));
 }
 static const v8::CFunction cf_copyBufferSubData = v8::CFunction::Make(ff_copyBufferSubData);
 #endif
@@ -2153,14 +2159,16 @@ static void f_vertexAttribIPointer(const Args& a) {
   GLenum p2; if (!wgl::argU32(a, 2, p2)) return;
   GLint p3; if (!wgl::argI32(a, 3, p3)) return;
   int64_t p4; if (!wgl::argI64(a, 4, p4)) return;
-  if (glq::active() && !glq::onGLThread() && p4 >= 0 && p4 <= 0x7fffffff) { glq::put(178u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4); return; }
-  glVertexAttribIPointer(p0, p1, p2, p3, (const void*)(intptr_t)p4);
+  if (p4 < 0) { wgl::synthError(GL_INVALID_VALUE); return; }
+  if (glq::active() && !glq::onGLThread() && p4 <= 0x7fffffff) { glq::put(178u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4); return; }
+  GLQ_SYNC(glVertexAttribIPointer(p0, p1, p2, p3, (const void*)(intptr_t)p4));
 }
 #if HOST_FAST_API
 static void ff_vertexAttribIPointer(v8::Local<v8::Object>, uint32_t p0, int32_t p1, uint32_t p2, int32_t p3, double d4) {
   const int64_t p4 = wgl::toI64(d4);
-  if (glq::active() && !glq::onGLThread() && p4 >= 0 && p4 <= 0x7fffffff) { glq::put(178u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4); return; }
-  glVertexAttribIPointer(p0, p1, p2, p3, (const void*)(intptr_t)p4);
+  if (p4 < 0) { wgl::synthError(GL_INVALID_VALUE); return; }
+  if (glq::active() && !glq::onGLThread() && p4 <= 0x7fffffff) { glq::put(178u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4); return; }
+  GLQ_SYNC(glVertexAttribIPointer(p0, p1, p2, p3, (const void*)(intptr_t)p4));
 }
 static const v8::CFunction cf_vertexAttribIPointer = v8::CFunction::Make(ff_vertexAttribIPointer);
 #endif
@@ -2203,16 +2211,18 @@ static void f_drawElementsInstanced(const Args& a) {
   GLenum p2; if (!wgl::argU32(a, 2, p2)) return;
   int64_t p3; if (!wgl::argI64(a, 3, p3)) return;
   GLint p4; if (!wgl::argI32(a, 4, p4)) return;
-  if (glq::active() && !glq::onGLThread() && p3 >= 0 && p3 <= 0x7fffffff) { glq::put(181u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4); return; }
+  if (p3 < 0) { wgl::synthError(GL_INVALID_VALUE); return; }
+  if (glq::active() && !glq::onGLThread() && p3 <= 0x7fffffff) { glq::put(181u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4); return; }
   ++wgl::drawCalls;
-  glDrawElementsInstanced(p0, p1, p2, (const void*)(intptr_t)p3, p4);
+  GLQ_SYNC(glDrawElementsInstanced(p0, p1, p2, (const void*)(intptr_t)p3, p4));
 }
 #if HOST_FAST_API
 static void ff_drawElementsInstanced(v8::Local<v8::Object>, uint32_t p0, int32_t p1, uint32_t p2, double d3, int32_t p4) {
   const int64_t p3 = wgl::toI64(d3);
-  if (glq::active() && !glq::onGLThread() && p3 >= 0 && p3 <= 0x7fffffff) { glq::put(181u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4); return; }
+  if (p3 < 0) { wgl::synthError(GL_INVALID_VALUE); return; }
+  if (glq::active() && !glq::onGLThread() && p3 <= 0x7fffffff) { glq::put(181u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4); return; }
   ++wgl::drawCalls;
-  glDrawElementsInstanced(p0, p1, p2, (const void*)(intptr_t)p3, p4);
+  GLQ_SYNC(glDrawElementsInstanced(p0, p1, p2, (const void*)(intptr_t)p3, p4));
 }
 static const v8::CFunction cf_drawElementsInstanced = v8::CFunction::Make(ff_drawElementsInstanced);
 #endif
@@ -2224,16 +2234,18 @@ static void f_drawRangeElements(const Args& a) {
   GLint p3; if (!wgl::argI32(a, 3, p3)) return;
   GLenum p4; if (!wgl::argU32(a, 4, p4)) return;
   int64_t p5; if (!wgl::argI64(a, 5, p5)) return;
-  if (glq::active() && !glq::onGLThread() && p5 >= 0 && p5 <= 0x7fffffff) { glq::put(182u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4, (uint32_t)p5); return; }
+  if (p5 < 0) { wgl::synthError(GL_INVALID_VALUE); return; }
+  if (glq::active() && !glq::onGLThread() && p5 <= 0x7fffffff) { glq::put(182u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4, (uint32_t)p5); return; }
   ++wgl::drawCalls;
-  glDrawRangeElements(p0, p1, p2, p3, p4, (const void*)(intptr_t)p5);
+  GLQ_SYNC(glDrawRangeElements(p0, p1, p2, p3, p4, (const void*)(intptr_t)p5));
 }
 #if HOST_FAST_API
 static void ff_drawRangeElements(v8::Local<v8::Object>, uint32_t p0, uint32_t p1, uint32_t p2, int32_t p3, uint32_t p4, double d5) {
   const int64_t p5 = wgl::toI64(d5);
-  if (glq::active() && !glq::onGLThread() && p5 >= 0 && p5 <= 0x7fffffff) { glq::put(182u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4, (uint32_t)p5); return; }
+  if (p5 < 0) { wgl::synthError(GL_INVALID_VALUE); return; }
+  if (glq::active() && !glq::onGLThread() && p5 <= 0x7fffffff) { glq::put(182u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4, (uint32_t)p5); return; }
   ++wgl::drawCalls;
-  glDrawRangeElements(p0, p1, p2, p3, p4, (const void*)(intptr_t)p5);
+  GLQ_SYNC(glDrawRangeElements(p0, p1, p2, p3, p4, (const void*)(intptr_t)p5));
 }
 static const v8::CFunction cf_drawRangeElements = v8::CFunction::Make(ff_drawRangeElements);
 #endif
@@ -2562,15 +2574,17 @@ static void f_bindBufferRange(const Args& a) {
   GLuint p2; if (!wgl::argU32(a, 2, p2)) return;
   int64_t p3; if (!wgl::argI64(a, 3, p3)) return;
   int64_t p4; if (!wgl::argI64(a, 4, p4)) return;
-  if (glq::active() && !glq::onGLThread() && p3 >= 0 && p3 <= 0x7fffffff && p4 >= 0 && p4 <= 0x7fffffff) { glq::put(201u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4); return; }
-  glBindBufferRange(p0, p1, p2, p3, p4);
+  if (p3 < 0 || p4 < 0) { wgl::synthError(GL_INVALID_VALUE); return; }
+  if (glq::active() && !glq::onGLThread() && p3 <= 0x7fffffff && p4 <= 0x7fffffff) { glq::put(201u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4); return; }
+  GLQ_SYNC(glBindBufferRange(p0, p1, p2, p3, p4));
 }
 #if HOST_FAST_API
 static void ff_bindBufferRange(v8::Local<v8::Object>, uint32_t p0, uint32_t p1, uint32_t p2, double d3, double d4) {
   const int64_t p3 = wgl::toI64(d3);
   const int64_t p4 = wgl::toI64(d4);
-  if (glq::active() && !glq::onGLThread() && p3 >= 0 && p3 <= 0x7fffffff && p4 >= 0 && p4 <= 0x7fffffff) { glq::put(201u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4); return; }
-  glBindBufferRange(p0, p1, p2, p3, p4);
+  if (p3 < 0 || p4 < 0) { wgl::synthError(GL_INVALID_VALUE); return; }
+  if (glq::active() && !glq::onGLThread() && p3 <= 0x7fffffff && p4 <= 0x7fffffff) { glq::put(201u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4); return; }
+  GLQ_SYNC(glBindBufferRange(p0, p1, p2, p3, p4));
 }
 static const v8::CFunction cf_bindBufferRange = v8::CFunction::Make(ff_bindBufferRange);
 #endif

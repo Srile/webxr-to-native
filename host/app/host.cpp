@@ -54,7 +54,7 @@ static Host* g_pipeHost = nullptr;
 static XrFrameInfo g_glFrame;
 static bool g_glBegun = false;
 enum : uint32_t { kOpXrBegin = 40, kOpXrEnd = 41 };
-struct PipeEnd { XrTime displayTime; uint32_t shouldRender; uint32_t pad; XrPosef pose[2]; XrFovf fov[2]; };
+struct PipeEnd { XrTime displayTime; uint32_t shouldRender; uint32_t viewCount; XrPosef pose[2]; XrFovf fov[2]; };
 constexpr uint32_t kPipeEndWords = (uint32_t)((sizeof(PipeEnd) + 3) / 4);
 
 Host::Host(android_app* app) : app_(app) {}
@@ -455,7 +455,7 @@ uint32_t Host::opXrEnd(const uint32_t* c) {  // [op, PipeEnd]
   Host* h = g_pipeHost;
   PipeEnd e; memcpy(&e, c + 1, sizeof e);
   if (g_glBegun) {
-    g_glFrame.displayTime = e.displayTime;
+    g_glFrame.displayTime = e.displayTime; g_glFrame.viewCount = e.viewCount;
     for (int i = 0; i < 2; ++i) { g_glFrame.viewPose[i] = e.pose[i]; g_glFrame.viewFov[i] = e.fov[i]; }
     submitKeepingPageFb([&] { h->xr_.endFrame(g_glFrame, g_glFrame.shouldRender); });
   }
@@ -488,7 +488,7 @@ void Host::xrTickPipelined() {
   if (jsUp_) engine_.run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) { xrDispatchFrame(iso, ctx, f, xr_.baseIsFloor()); });
   const double t1 = loop_.now(); jsMs_ += t1 - t0;
   if (f.shouldRender && !shots_.empty()) captureShots(&g_glFrame);  // a sync: reads the GL thread's frame once it has run
-  PipeEnd e{}; e.displayTime = f.displayTime; e.shouldRender = f.shouldRender;
+  PipeEnd e{}; e.displayTime = f.displayTime; e.shouldRender = f.shouldRender; e.viewCount = f.viewCount;
   for (int i = 0; i < 2; ++i) { e.pose[i] = f.viewPose[i]; e.fov[i] = f.viewFov[i]; }
   const uint32_t pos = glq::reserve(1 + kPipeEndWords); uint32_t* d = glq::data() + pos;
   d[0] = kOpXrEnd; memcpy(d + 1, &e, sizeof e); glq::commit(pos + 1 + kPipeEndWords);
@@ -542,16 +542,19 @@ void Host::xrTick() {
   });
   if (!begun) return;
   double t0 = loop_.now(); waitMs_ += t0 - tw;
+  const bool dispatch = shouldDispatchXrFrame(f.shouldRender, xr_.swapchainWidth() > 0, f.colorTexture);
   gc_.setInFrame(true);  // pre-submit window: a GC pause from here to xrEndFrame's return delays the frame
-  if (mode_ == "native-clear") { if (f.shouldRender) clear_.drawXr(f); }
-  else if (jsUp_) {
-    dispatchReset(f);
-    engine_.run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) { xrDispatchFrame(iso, ctx, f, xr_.baseIsFloor()); });
+  if (dispatch) {
+    if (mode_ == "native-clear") { if (f.shouldRender) clear_.drawXr(f); }
+    else if (jsUp_) {
+      dispatchReset(f);
+      engine_.run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) { xrDispatchFrame(iso, ctx, f, xr_.baseIsFloor()); });
+    }
   }
   const double t1 = loop_.now(); jsMs_ += t1 - t0;
-  if (f.shouldRender) captureShots(&f);
+  if (dispatch && f.shouldRender) captureShots(&f);
   // With the GL thread on, this waits for the frame's commands to run, then submits (end = the GL tail).
-  glq::sync("endFrame", [&] { if (jsUp_) submitKeepingPageFb([&] { xr_.endFrame(f, f.shouldRender); }); else xr_.endFrame(f, f.shouldRender); });
+  glq::sync("endFrame", [&] { if (jsUp_) submitKeepingPageFb([&] { xr_.endFrame(f, dispatch && f.shouldRender); }); else xr_.endFrame(f, dispatch && f.shouldRender); });
   const double t2 = loop_.now();
   gc_.setInFrame(false);
   if (jsUp_) gc_.afterSubmit();  // the next frame starts with an emptied young generation when it was filling up

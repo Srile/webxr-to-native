@@ -1125,7 +1125,7 @@ struct IntList { const GLint* p = nullptr; };
 bool intList(const Args& a, int i, int offIdx, int count, IntList& out) {
   View v; if (!wgl::argView(a, i, v)) return false; if (!wgl::window(a, v, offIdx, -1)) return false;
   if (v.elem != 4) { wgl::typeError(a.GetIsolate(), "WebGL: multiDraw lists must be Int32Array"); return false; }
-  if (v.len < (size_t)count * 4) { wgl::rangeError(a.GetIsolate(), "WebGL: multiDraw list shorter than drawcount"); return false; }
+  if (count < 0 || v.len < (size_t)count * 4) { wgl::rangeError(a.GetIsolate(), "WebGL: multiDraw list shorter than drawcount"); return false; }
   out.p = (const GLint*)v.data; return true;
 }
 inline void setDrawId(GLint loc, GLint i) {

@@ -330,6 +330,8 @@ export function install(g) {
       if (active === session) active = null
       swap = null
       opaque = undefined
+      const gl = typeof g.__hostGL === 'function' ? g.__hostGL() : null
+      if (gl && typeof gl._setXrOpaqueAcquired === 'function') gl._setXrOpaqueAcquired(true)
       input.reset()
       if (scene) scene.clear()
       sceneGen = -1
@@ -367,10 +369,12 @@ export function install(g) {
     // the page's framebuffer bindings hold across XR frames, hidden ones too: the host unbinds for its submit and
     // binds them again as soon as it returns (app/host.cpp submitKeepingPageFb), so nothing is reset here
     const gl = typeof g.__hostGL === 'function' ? g.__hostGL() : null
+    if (gl && typeof gl._setXrOpaqueAcquired === 'function') gl._setXrOpaqueAcquired(!!hostFrame.colorTexture)
     if (gl && gl.__hostXrFrameStart) gl.__hostXrFrameStart()
     if (session.visibilityState !== 'hidden') {
-      // the projection layers' colorTexture now names this frame's image wherever the page attached it
-      if (opaque !== undefined && opaque._ctx) {
+      // the projection layers' colorTexture now names this frame's image wherever the page attached it;
+      // skip reattach/clear when colorTexture == 0 (unacquired or timed-out swapchain frame)
+      if (opaque !== undefined && opaque._ctx && hostFrame.colorTexture) {
         try { opaque._ctx._reattachOpaque(opaque) } catch (e) { log(3, 'opaque texture reattach: ' + (e && e.stack || e)) }
         // ...and cleared there, as a browser clears it each frame (host.json xr.clearFrame: false opts out)
         if (config().clearFrame !== false) { try { opaque._ctx._clearOpaque(opaque, 0) } catch (e) { log(3, 'opaque texture clear: ' + (e && e.stack || e)) } }
@@ -398,7 +402,11 @@ export function install(g) {
     if (type === 'state') device.dispatchHostEvent({ type: 'visibilitychange', visible: a > 0.5, focused: b > 0.5 })
     else if (type === 'rate') { if (a > 0) device.dispatchHostEvent({ type: 'frameratechange', rate: a }) }
     else if (type === 'reset') device.dispatchHostEvent({ type: 'referencespacereset' })
-    else if (type === 'end') { platformEnded = true; device.dispatchHostEvent({ type: 'end' }) }
+    else if (type === 'end') {
+      const gl = typeof g.__hostGL === 'function' ? g.__hostGL() : null
+      if (gl && typeof gl._setXrOpaqueAcquired === 'function') gl._setXrOpaqueAcquired(true)
+      platformEnded = true; device.dispatchHostEvent({ type: 'end' })
+    }
   }
 
   if (nx) {
